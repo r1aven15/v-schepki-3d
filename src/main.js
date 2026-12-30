@@ -5,6 +5,7 @@ import * as CANNON from 'cannon-es';
 import { LEVELS } from './levels.js';
 import { Sfx } from './audio.js';
 import { buildPano } from './panos.js';
+import { Music } from './music.js';
 
 const $ = (id) => document.getElementById(id);
 const DBG = location.search.includes('dbg');
@@ -18,16 +19,23 @@ const SHOT_SPEED = 28;
 const AIM_PLANE_Z = 0.5;
 const BOND_GAP = 0.07;
 const BOND_OVERLAP = 0.42;
-const BREAK_SPEED = 4.5; // связь рвётся, если блоки резко разошлись, м/с
-const BREAK_STRETCH = 0.2; // ...или растянулись, м
-const BREAK_ANG = 12; // ...или резко довернулись, рад/с
-const IMPACT_BOND_RADIUS = 0.95; // попадание рвёт связи в этом радиусе
-const ICE_BOND_RADIUS = 1.2;
-const PUNCH_RADIUS = 1.15; // блоки, которые выбивает удар
+const BREAK_SPEED = 2.6; // связь рвётся, если блоки резко разошлись, м/с
+const BREAK_STRETCH = 0.08; // ...или растянулись, м
+const BREAK_ANG = 6; // ...или резко довернулись, рад/с
+const IMPACT_BOND_RADIUS = 1.2; // попадание рвёт связи в этом радиусе
+const MATERIAL_BOND_RADIUS = { ice: 1.55, sand: 1.3, stone: 1.1 };
+const SECONDARY_BOND_RADIUS = 0.72; // доля радиуса для второго и следующих касаний шара
+const PUNCH_RADIUS = 1.25; // блоки, которые выбивает удар
 const PUNCH_K = 9;
 const PUNCH_UP = 0.6;
-const BLAST_RADIUS = 1.4;
-const BLAST_K = 0.5;
+const BLAST_RADIUS = 1.5;
+const BLAST_K = 0.7;
+// Хрупкость: с какой скорости удар блока о землю или другой блок начинает рвать связи вокруг
+const CRACK_SPEED = { wood: 1.9, woodDark: 1.5, ice: 1.3, sand: 1.55, stone: 2.4 };
+const CRACK_RADIUS = 0.5; // радиус крошения на пороговой скорости, м
+const CRACK_RADIUS_V = 0.11; // прибавка радиуса за каждый м/с
+const CRACK_RADIUS_MAX = 1.5;
+const CRACK_MAX = 4; // сколько связей максимум рвёт один удар
 const TARGET_IMPACT = 4.5; // жёсткий удар блока/человечка — выбивает сразу
 const TARGET_LAND = 2.5; // упавший человечек выбывает, приземлившись на такой скорости
 const TARGET_FALL = 0.35; // просел на столько — значит падает
@@ -99,6 +107,7 @@ const PANOS = {
 };
 
 const sfx = new Sfx();
+const music = new Music();
 
 // ---------- Сохранение ----------
 function defaultSave() {
@@ -1009,6 +1018,7 @@ const S = {
 let inPrestep = false;
 const pendingKills = [];
 const pendingBlasts = [];
+const pendingCracks = [];
 
 // ---------- Предметы сцены ----------
 const ballGeo = new THREE.SphereGeometry(0.42, 18, 14);
@@ -1115,6 +1125,18 @@ function addBlock(b) {
   });
   if (b.rot) body.quaternion.setFromEuler(b.rot.x || 0, b.rot.y || 0, b.rot.z || 0);
   body.kind = 'block';
+  body.matKey = b.mat;
+  const bmat = b.mat;
+  // Удар блока о землю или другой блок крошит связи рядом с местом удара.
+  body.addEventListener('collide', (e) => {
+    if (inPrestep) return;
+    const other = e.body;
+    if (other.kind !== 'ground' && other.kind !== 'block' && other.kind !== 'target') return;
+    const v = Math.abs(e.contact.getImpactVelocityAlongNormal());
+    if (v < (CRACK_SPEED[bmat] || 2.2)) return;
+    const c = e.contact;
+    pendingCracks.push({ mat: bmat, v, x: c.bi.position.x + c.ri.x, y: c.bi.position.y + c.ri.y, z: c.bi.position.z + c.ri.z });
+  });
   world.addBody(body);
   return { body, mesh, mat: b.mat, data: b };
 }
@@ -1146,6 +1168,7 @@ function loadLevel(idx, mode) {
   S.levelIdx = clamp(idx, 0, LEVELS.length - 1);
   const lvl = LEVELS[S.levelIdx];
   buildEnv(lvl.theme, lvl.id);
+  music.setTrack((PANOS[lvl.id] || PANOS[1]).key);
   createWorld();
   const built = lvl.build();
 
@@ -1216,6 +1239,7 @@ function loadLevel(idx, mode) {
   inPrestep = false;
   pendingKills.length = 0;
   pendingBlasts.length = 0;
+  pendingCracks.length = 0;
 
   if (mode !== 'menu') $('hud').classList.remove('hidden');
   updateHud();
@@ -1393,6 +1417,44 @@ function processPending() {
     const b = pendingBlasts.shift();
     blast(b.pt, b.big, b.matKey, b.dir);
   }
+  while (pendingCracks.length) {
+    const c = pendingCracks.shift();
+    crackAt(c);
+  }
+}
+
+// Удар блока крошит ближайшие связи: чем сильнее удар, тем шире и надёжнее.
+function crackAt(ev) {
+  if (!world || !S.bonds.length) return;
+  if (ev.v < (CRACK_SPEED[ev.mat] || 2.2)) return;
+  const r = Math.min(CRACK_RADIUS_MAX, CRACK_RADIUS + CRACK_RADIUS_V * ev.v);
+  const prob = Math.min(1, 0.8 * (0.45 + 0.25 * ev.v));
+  const cand = [];
+  for (const b of S.bonds) {
+    b.a.pointToWorldFrame(b.c.pivotA, bTmp);
+    const dx = bTmp.x - ev.x;
+    const dy = bTmp.y - ev.y;
+    const dz = bTmp.z - ev.z;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < r * r) cand.push({ b, d2 });
+  }
+  if (!cand.length) return;
+  cand.sort((p, q) => p.d2 - q.d2);
+  let cnt = 0;
+  for (const c of cand) {
+    if (cnt >= CRACK_MAX) break;
+    if (Math.random() >= prob) continue;
+    const i = S.bonds.indexOf(c.b);
+    if (i < 0) continue;
+    c.b.a.wakeUp();
+    c.b.b.wakeUp();
+    breakBond(i);
+    cnt++;
+  }
+  if (cnt > 0) {
+    const dust = ev.mat === 'ice' ? [0xffffff, 0xcdeeff, 0x9fd4f5] : ev.mat === 'wood' || ev.mat === 'woodDark' ? [0xd9a05f, 0x8a5a2b, 0xf0c890] : [0xd9b06c, 0xb98a4e, 0xe8d3b0];
+    particles.burst(ev.x, ev.y, ev.z, 4, dust, 2.4, 0.4, { size: 0.11, grav: -9 });
+  }
 }
 
 const bTmp = new CANNON.Vec3();
@@ -1401,9 +1463,17 @@ function breakBond(i) {
   const b = S.bonds[i];
   if (world) world.removeConstraint(b.c);
   S.bonds.splice(i, 1);
+  wakeTargets();
   if (S.time - S.lastCrack > 0.1) {
     S.lastCrack = S.time;
     sfx.crack(b.mat);
+  }
+}
+
+// Будим всех живых человечков: спящий в воздухе без опоры иначе так и висит.
+function wakeTargets() {
+  for (const t of S.targets) {
+    if (t.alive && !t.gone && t.body.sleepState !== CANNON.Body.AWAKE) t.body.wakeUp();
   }
 }
 
@@ -1416,10 +1486,11 @@ function wakeAllBlocks() {
 function blast(point, big, matKey, dir) {
   if (!world) return;
   wakeAllBlocks();
+  wakeTargets();
 
   // 1. Рвём связи рядом с точкой попадания.
-  const baseR = matKey === 'ice' ? ICE_BOND_RADIUS : IMPACT_BOND_RADIUS;
-  const R = big ? baseR : baseR * 0.72;
+  const baseR = MATERIAL_BOND_RADIUS[matKey] || IMPACT_BOND_RADIUS;
+  const R = big ? baseR : baseR * SECONDARY_BOND_RADIUS;
   for (let i = S.bonds.length - 1; i >= 0; i--) {
     const b = S.bonds[i];
     b.a.pointToWorldFrame(b.c.pivotA, bTmp);
@@ -1594,6 +1665,19 @@ function updatePlaying(dt) {
     const p = S.blocks[i].body.position;
     if (p.y < -14 || Math.abs(p.x) > 32 || p.z > 45 || p.z < -45) removeBlock(i);
   }
+
+  // если обломки ещё шевелятся — будим человечков, чтобы никто не спал в воздухе
+  let rubbleMoving = S.time - S.lastCrack < 0.15;
+  if (!rubbleMoving) {
+    for (const bl of S.blocks) {
+      const body = bl.body;
+      if (body.sleepState !== CANNON.Body.SLEEPING && body.velocity.lengthSquared() + body.angularVelocity.lengthSquared() > 0.05) {
+        rubbleMoving = true;
+        break;
+      }
+    }
+  }
+  if (rubbleMoving) wakeTargets();
 
   // человечки: сначала падают и кувыркаются, выбывают при приземлении или жёстком ударе
   for (const t of S.targets) {
@@ -1828,15 +1912,25 @@ function updatePauseSoundBtn() {
   $('soundBtn').setAttribute('aria-label', sfx.enabled ? 'Звук включён' : 'Звук выключен');
 }
 
+function initAudio() {
+  sfx.init();
+  sfx.resume();
+  if (sfx.ctx) {
+    music.attach(sfx.ctx, sfx.master);
+    music.sync(sfx.enabled);
+  }
+}
+
 function toggleSound() {
   sfx.enabled = !sfx.enabled;
   save.sound = sfx.enabled;
   persist();
   updatePauseSoundBtn();
   if (sfx.enabled) {
-    sfx.init();
-    sfx.resume();
+    initAudio();
     sfx.click();
+  } else {
+    music.sync(false);
   }
 }
 
@@ -1879,12 +1973,13 @@ function startLevel(idx) {
   $('hud').classList.remove('hidden');
   S.hintT = 3.6;
   updateHud();
-  sfx.init();
-  sfx.resume();
+  music.duck(1);
+  initAudio();
 }
 
 function goMenu() {
   S.screen = 'menu';
+  music.duck(1);
   loadLevel(Math.min(save.unlocked - 1, LEVELS.length - 1), 'menu');
   $('hud').classList.add('hidden');
   $('hint').classList.remove('show');
@@ -1897,12 +1992,14 @@ function pauseGame() {
   if (S.screen !== 'playing') return;
   S.screen = 'pause';
   S.aiming = false;
+  music.duck(0.4);
   showOverlay('pause');
   updatePauseSoundBtn();
 }
 function resumeGame() {
   if (S.screen !== 'pause') return;
   S.screen = 'playing';
+  music.duck(1);
   hideOverlays();
   $('hud').classList.remove('hidden');
 }
@@ -1987,8 +2084,7 @@ updateFsButtons();
 
 // кнопки меню
 $('playBtn').addEventListener('click', () => {
-  sfx.init();
-  sfx.resume();
+  initAudio();
   sfx.click();
   startLevel(Math.min(save.unlocked - 1, LEVELS.length - 1));
 });
@@ -2094,8 +2190,7 @@ canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
   if (S.screen !== 'playing') return;
   e.preventDefault();
-  sfx.init();
-  sfx.resume();
+  initAudio();
   S.aiming = true;
   S.pointerId = e.pointerId;
   try {
@@ -2158,8 +2253,7 @@ window.addEventListener('keydown', (e) => {
 
 // первый ввод — запускаем звук
 document.addEventListener('pointerdown', () => {
-  sfx.init();
-  sfx.resume();
+  initAudio();
 }, true);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && S.screen === 'playing') pauseGame();
@@ -2311,6 +2405,7 @@ window.__game = {
         z: +t.body.position.z.toFixed(2),
         speed: +t.body.velocity.length().toFixed(2),
       })),
+      music: music.info(),
       unlocked: save.unlocked,
       scores: save.scores,
     };
@@ -2323,6 +2418,21 @@ window.__game = {
     S.aimPoint.set(clamp(x, -5.2, 5.2), clamp(y, 0.12, 11.5), AIM_PLANE_Z);
     aimCannonAt(S.aimPoint);
     return shoot(S.aimPoint);
+  },
+  // для проверки: есть ли под живым человечком опора
+  targetSupport() {
+    return S.targets.filter((t) => t.alive).map((t) => {
+      const p = t.body.position;
+      const feet = p.y - 0.29;
+      let sup = 0;
+      for (const bl of S.blocks) {
+        const q = bl.body.position;
+        const d = bl.data;
+        const tilted = Math.abs(bl.body.quaternion.x) + Math.abs(bl.body.quaternion.z) > 0.25;
+        if (Math.abs(q.x - p.x) < d.w / 2 + 0.25 && Math.abs(q.z - p.z) < d.d / 2 + 0.25 && Math.abs(q.y + d.h / 2 - feet) < 0.35 && !tilted) sup++;
+      }
+      return { idx: t.idx, y: +p.y.toFixed(2), feet: +feet.toFixed(2), speed: +t.body.velocity.length().toFixed(2), falling: !!t.falling, support: sup };
+    });
   },
   levels: LEVELS.map((l) => ({ id: l.id, name: l.name, ammo: l.ammo, targets: COUNTS[l.id - 1] })),
 };
