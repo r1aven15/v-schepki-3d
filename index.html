@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#2f8fe8">
+<title>В ЩЕПКИ! 3D — разрушь башню онлайн</title>
+<meta name="description" content="В ЩЕПКИ! 3D — браузерная физическая игра: стреляй из пушки и разрушай деревянные, ледяные и каменные крепости. Работает на телефоне и компьютере, без установки.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <canvas id="c" aria-label="Игровое поле"></canvas>
+
+  <!-- ВЕРХНИЕ ПОКАЗАТЕЛИ -->
+  <div id="hud" class="hud hidden">
+    <div class="hud-left">
+      <div class="pill ammo" title="Снаряды"><span class="ico">💣</span><b id="ammo">0</b></div>
+    </div>
+    <div class="hud-mid">
+      <div class="lvl-line">Уровень <b id="lvlNum">1</b></div>
+      <div id="dots" class="dots" aria-hidden="true"></div>
+    </div>
+    <div class="hud-right">
+      <div class="pill men" title="Сбито человечков">
+        <svg class="man-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4.6" fill="#2b2523"/><rect x="6.4" y="5.2" width="11.2" height="3.2" rx="1.6" fill="#e8412c"/><path d="M5 21c0-5 2.8-8.2 7-8.2s7 3.2 7 8.2z" fill="#e8412c"/></svg>
+        <b id="menCount">0/0</b>
+      </div>
+      <button id="pauseBtn" class="icon-btn" type="button" aria-label="Пауза">⏸</button>
+    </div>
+  </div>
+
+  <div id="hint" class="hint hidden">Прицелься и отпусти — выстрел. Сбей всех человечков!</div>
+
+  <!-- МЕНЮ -->
+  <div id="menu" class="overlay menu">
+    <div class="menu-inner">
+      <div class="kicker">Физическая 3D-игра</div>
+      <h1 class="logo">В ЩЕПКИ!<span class="logo-3d">3D</span></h1>
+      <p class="logo-sub">Разрушь башню и сбей всех человечков</p>
+      <div class="menu-btns">
+        <button id="playBtn" class="btn primary" type="button">▶ Играть</button>
+        <div class="menu-row">
+          <button id="levelsBtn" class="btn" type="button">🗺 Уровни</button>
+          <button id="topBtn" class="btn" type="button">🏆 Рекорды</button>
+        </div>
+        <div class="menu-row">
+          <button id="howBtn" class="btn" type="button">🎮 Как играть</button>
+          <button id="soundBtn" class="btn square" type="button" aria-label="Звук">🔊</button>
+        </div>
+      </div>
+      <div class="ad-slot" id="adMenu">Здесь будет реклама или ваш баннер</div>
+      <div class="menu-foot">
+        <span id="bestMenu" class="best">🏆 Рекорд: <b>0</b></span>
+        <button id="shareBtn" class="btn small" type="button">📤 Поделиться</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- УРОВНИ -->
+  <div id="levels" class="overlay hidden">
+    <div class="card">
+      <h2>🗺 Уровни</h2>
+      <div id="levelsList" class="levels-list"></div>
+      <button class="btn primary close-x" data-close="levels" type="button">Закрыть</button>
+    </div>
+  </div>
+
+  <!-- КАК ИГРАТЬ -->
+  <div id="howto" class="overlay hidden">
+    <div class="card">
+      <h2>Как играть</h2>
+      <ul class="rules">
+        <li><b>Цель:</b> сбей всех красных человечков, пока не кончились снаряды.</li>
+        <li><b>Прицел:</b> нажми на экран (или веди мышью) — появится красный прицел. Отпусти палец или кнопку мыши — выстрел.</li>
+        <li>Один точный выстрел ломает связи между блоками. Всё, что выше, рушится и давит человечков.</li>
+        <li>Снарядов мало, поэтому целься в основание башни или в несущие столбы.</li>
+        <li>Человечки гибнут от прямого попадания, от падающих блоков и от падения с высоты.</li>
+        <li>Кончились снаряды — можно добить уровень за просмотр рекламы (+2 снаряда).</li>
+      </ul>
+      <button class="btn primary close-x" data-close="howto" type="button">Понятно</button>
+    </div>
+  </div>
+
+  <!-- РЕКОРДЫ -->
+  <div id="top" class="overlay hidden">
+    <div class="card">
+      <h2>🏆 Доска почёта</h2>
+      <div id="topList" class="top-list"></div>
+      <button class="btn primary close-x" data-close="top" type="button">Закрыть</button>
+    </div>
+  </div>
+
+  <!-- ПАУЗА -->
+  <div id="pause" class="overlay hidden">
+    <div class="card small">
+      <h2>Пауза</h2>
+      <p class="card-text">Передохни. Башня не убежит.</p>
+      <button id="resumeBtn" class="btn primary" type="button">▶ Продолжить</button>
+      <button id="restartBtn" class="btn" type="button">🔁 Заново</button>
+      <button id="pauseSoundBtn" class="btn" type="button">🔊 Звук: вкл</button>
+      <button id="pauseMenuBtn" class="btn" type="button">В меню</button>
+    </div>
+  </div>
+
+  <!-- ПОБЕДА -->
+  <div id="win" class="overlay hidden">
+    <div class="card">
+      <div class="kicker win-kick">Уровень пройден</div>
+      <h2 id="winTitle">В щепки!</h2>
+      <div id="winStars" class="stars">★★★</div>
+      <div class="result-row">
+        <div><span>Очки</span><b id="winScore">0</b></div>
+        <div><span>Сбито</span><b id="winKilled">0/0</b></div>
+        <div><span>Снаряды</span><b id="winAmmo">0</b></div>
+      </div>
+      <div class="name-row">
+        <label for="nameInput">Имя</label>
+        <input id="nameInput" type="text" maxlength="14" autocomplete="off" spellcheck="false" placeholder="Стрелок">
+      </div>
+      <div id="winTop" class="top-list"></div>
+      <div class="over-btns">
+        <button id="nextBtn" class="btn primary" type="button">▶ Следующий уровень</button>
+        <button id="replayBtn" class="btn" type="button">🔁 Заново</button>
+        <button id="shareWinBtn" class="btn" type="button">📤 Поделиться</button>
+        <button id="winMenuBtn" class="btn" type="button">В меню</button>
+      </div>
+      <div class="ad-slot small">Здесь будет реклама или ваш баннер</div>
+    </div>
+  </div>
+
+  <!-- ПРОВАЛ -->
+  <div id="fail" class="overlay hidden">
+    <div class="card">
+      <h2>Снаряды кончились!</h2>
+      <p id="failText" class="card-text">Осталось сбить человечков: 0</p>
+      <div class="over-btns">
+        <button id="adAmmoBtn" class="btn primary" type="button">📺 +2 снаряда за рекламу</button>
+        <button id="failRetryBtn" class="btn" type="button">🔁 Заново</button>
+        <button id="failMenuBtn" class="btn" type="button">В меню</button>
+      </div>
+      <div class="ad-slot small">Здесь будет реклама или ваш баннер</div>
+    </div>
+  </div>
+
+  <!-- ЗАГЛУШКА РЕКЛАМЫ -->
+  <div id="adModal" class="overlay hidden">
+    <div class="card small">
+      <h2>Реклама (заглушка)</h2>
+      <p class="card-text">Здесь будет rewarded-видео или баннер партнёрской сети. В демо — просто заглушка: нажми и получи +2 снаряда.</p>
+      <button id="adWatchBtn" class="btn primary" type="button">▶ Смотреть и получить +2</button>
+      <button id="adCancelBtn" class="btn" type="button">Отмена</button>
+    </div>
+  </div>
+
+  <div id="err" class="overlay hidden">
+    <div class="card small">
+      <h2>Не удалось запустить 3D</h2>
+      <p class="card-text">Открой игру в современном браузере с включённой графикой (Chrome, Safari, Firefox, Edge).</p>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</div>
+<script src="game.js"></script>
+</body>
+</html>

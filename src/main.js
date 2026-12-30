@@ -1,0 +1,1739 @@
+// «В ЩЕПКИ! 3D» — браузерная физическая игра.
+// Графика: Three.js. Физика: cannon-es. Сборка: esbuild -> game.js
+import * as THREE from 'three';
+import * as CANNON from 'cannon-es';
+import { LEVELS } from './levels.js';
+import { Sfx } from './audio.js';
+
+const $ = (id) => document.getElementById(id);
+const DBG = location.search.includes('dbg');
+const dbg = (...a) => { if (DBG) console.log('[dbg]', ...a); };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// ---------- Настройки ----------
+const GRAVITY = -24;
+const SHOT_SPEED = 28;
+const AIM_PLANE_Z = 0.5;
+const BOND_GAP = 0.07;
+const BOND_OVERLAP = 0.42;
+const BREAK_SPEED = 4.2;
+const BREAK_STRETCH = 0.24;
+const IMPACT_BOND_RADIUS = 1.75;
+const BLAST_RADIUS = 3.1;
+const SHOT_COOLDOWN = 0.35;
+const TARGET_DROP = 0.95;
+const SAVE_KEY = 'v-schepki-save-v1';
+const TRAJ_N = 14;
+
+// Реклама: заглушки. Подключение реальной рекламы — по договорённости.
+const ADS_ENABLED = true;
+
+const THEMES = {
+  desert: { skyTop: '#1f6fd8', skyMid: '#63b4f4', skyBot: '#cfeeff', fog: '#cfe9fa', g1: '#e9c186', g2: '#cf9c5c', water: '#e6c691', mount: '#c9a47c', snowCap: true, ground: 'sand' },
+  snow: { skyTop: '#1668d4', skyMid: '#5aabf0', skyBot: '#c4e8ff', fog: '#c9e6fa', g1: '#f6faff', g2: '#d2e3f2', water: '#4f9fd8', mount: '#7f9dc0', snowCap: true, ground: 'snow' },
+  canyon: { skyTop: '#1c68cc', skyMid: '#7eb6ee', skyBot: '#ffe2bb', fog: '#f2ddc3', g1: '#e3b178', g2: '#c58850', water: '#d9a56c', mount: '#b06f43', snowCap: true, ground: 'sand' },
+};
+
+const sfx = new Sfx();
+
+// ---------- Сохранение ----------
+function defaultSave() {
+  return { unlocked: 1, stars: {}, scores: [], name: '', sound: true, lastEntryId: null };
+}
+function loadSave() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SAVE_KEY) || '{}');
+    const s = Object.assign(defaultSave(), raw);
+    if (!Array.isArray(s.scores)) s.scores = [];
+    if (!s.stars || typeof s.stars !== 'object') s.stars = {};
+    return s;
+  } catch (e) {
+    return defaultSave();
+  }
+}
+const save = loadSave();
+sfx.enabled = save.sound !== false;
+function persist() {
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) {}
+}
+
+// ---------- Рендер ----------
+const canvas = $('c');
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+} catch (e) {
+  $('err').classList.remove('hidden');
+  throw e;
+}
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(52, 1, 0.1, 400);
+
+const hemi = new THREE.HemisphereLight(0xd9efff, 0x9a8a72, 1.05);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff4e0, 2.1);
+sun.position.set(11, 24, 15);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.camera.left = -13;
+sun.shadow.camera.right = 13;
+sun.shadow.camera.top = 16;
+sun.shadow.camera.bottom = -9;
+sun.shadow.camera.near = 2;
+sun.shadow.camera.far = 70;
+sun.shadow.bias = -0.0008;
+sun.shadow.normalBias = 0.035;
+scene.add(sun);
+scene.add(sun.target);
+
+const envGroup = new THREE.Group();
+const structGroup = new THREE.Group();
+const cannonGroup = new THREE.Group();
+scene.add(envGroup, structGroup, cannonGroup);
+// ---------- Текстуры (рисуем на canvas) ----------
+function rng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+function makeTex(w, h, draw, repeat) {
+  const cv = document.createElement('canvas');
+  cv.width = w;
+  cv.height = h;
+  const g = cv.getContext('2d');
+  draw(g, w, h);
+  const t = new THREE.CanvasTexture(cv);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 4;
+  if (repeat) t.repeat.set(repeat[0], repeat[1]);
+  return t;
+}
+function speckle(g, w, h, seed, n, colors, maxS = 3) {
+  const rand = rng(seed);
+  for (let i = 0; i < n; i++) {
+    g.fillStyle = colors[Math.floor(rand() * colors.length)];
+    g.globalAlpha = 0.18 + rand() * 0.45;
+    const s = 1 + rand() * maxS;
+    g.fillRect(rand() * w, rand() * h, s, s);
+  }
+  g.globalAlpha = 1;
+}
+
+const woodTex = makeTex(256, 256, (g, w, h) => {
+  const grd = g.createLinearGradient(0, 0, 0, h);
+  grd.addColorStop(0, '#e2ab6b');
+  grd.addColorStop(1, '#c78c4c');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 5; i++) {
+    const x = i * 51.2;
+    g.fillStyle = 'rgba(92,52,16,.34)';
+    g.fillRect(x, 0, 3, h);
+    g.fillStyle = 'rgba(255,236,205,.24)';
+    g.fillRect(x + 3, 0, 2, h);
+  }
+  const rand = rng(11);
+  for (let i = 0; i < 80; i++) {
+    const x = rand() * w;
+    const y = rand() * h;
+    const len = 16 + rand() * 54;
+    g.strokeStyle = `rgba(112,66,24,${0.08 + rand() * 0.16})`;
+    g.lineWidth = 1 + rand() * 1.4;
+    g.beginPath();
+    g.moveTo(x, y);
+    g.lineTo(x + (rand() - 0.5) * 5, y + len);
+    g.stroke();
+  }
+});
+
+const iceTex = makeTex(256, 256, (g, w, h) => {
+  const grd = g.createLinearGradient(0, 0, w, h);
+  grd.addColorStop(0, '#e4f6ff');
+  grd.addColorStop(0.5, '#b2dcf7');
+  grd.addColorStop(1, '#8fc7ee');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, w, h);
+  const rand = rng(23);
+  for (let i = 0; i < 22; i++) {
+    g.strokeStyle = `rgba(255,255,255,${0.25 + rand() * 0.5})`;
+    g.lineWidth = 1 + rand() * 2.5;
+    g.beginPath();
+    const x = rand() * w;
+    const y = rand() * h;
+    g.moveTo(x, y);
+    g.lineTo(x + 30 + rand() * 60, y + 30 + rand() * 70);
+    g.stroke();
+  }
+  for (let i = 0; i < 12; i++) {
+    g.fillStyle = `rgba(120,180,225,${0.12 + rand() * 0.18})`;
+    g.beginPath();
+    g.ellipse(rand() * w, rand() * h, 12 + rand() * 30, 6 + rand() * 16, rand() * 3, 0, Math.PI * 2);
+    g.fill();
+  }
+  speckle(g, w, h, 31, 60, ['#ffffff', '#d8eeff'], 2.5);
+});
+
+const sandTex = makeTex(256, 256, (g, w, h) => {
+  const grd = g.createLinearGradient(0, 0, 0, h);
+  grd.addColorStop(0, '#edc988');
+  grd.addColorStop(1, '#d8ab69');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, w, h);
+  const rand = rng(41);
+  for (let i = 0; i < 8; i++) {
+    g.fillStyle = `rgba(170,120,60,${0.08 + rand() * 0.1})`;
+    g.fillRect(0, rand() * h, w, 2 + rand() * 6);
+  }
+  speckle(g, w, h, 43, 350, ['#b98a4e', '#f5dba8', '#a97b43'], 2.5);
+});
+
+const stoneTex = makeTex(256, 256, (g, w, h) => {
+  g.fillStyle = '#b5aea1';
+  g.fillRect(0, 0, w, h);
+  const rand = rng(53);
+  for (let r = 0; r < 4; r++) {
+    const y = r * 64;
+    g.fillStyle = 'rgba(80,74,64,.35)';
+    g.fillRect(0, y, w, 3);
+    g.fillStyle = 'rgba(255,255,255,.18)';
+    g.fillRect(0, y + 3, w, 2);
+    const off = (r % 2) * 64;
+    for (let c = 0; c < 4; c++) {
+      g.fillStyle = 'rgba(80,74,64,.3)';
+      g.fillRect((off + c * 64) % w, y, 3, 64);
+    }
+  }
+  for (let i = 0; i < 18; i++) {
+    g.fillStyle = `rgba(${90 + rand() * 40},${85 + rand() * 35},${75 + rand() * 30},${0.12 + rand() * 0.14})`;
+    g.fillRect(rand() * w, rand() * h, 20 + rand() * 40, 10 + rand() * 26);
+  }
+  speckle(g, w, h, 59, 180, ['#8f887b', '#d3cdc0', '#7a7368'], 2.5);
+});
+
+function makeGroundTex(theme) {
+  const th = THEMES[theme];
+  return makeTex(512, 512, (g, w, h) => {
+    const grd = g.createLinearGradient(0, 0, 0, h);
+    grd.addColorStop(0, th.g1);
+    grd.addColorStop(1, th.g2);
+    g.fillStyle = grd;
+    g.fillRect(0, 0, w, h);
+    const rand = rng(theme === 'snow' ? 71 : 73);
+    for (let i = 0, n = theme === 'snow' ? 14 : 10; i < n; i++) {
+      g.fillStyle = theme === 'snow' ? `rgba(165,200,232,${0.05 + rand() * 0.07})` : `rgba(150,100,50,${0.04 + rand() * 0.05})`;
+      g.beginPath();
+      g.ellipse(rand() * w, rand() * h, 24 + rand() * 54, 10 + rand() * 26, rand() * 3, 0, Math.PI * 2);
+      g.fill();
+    }
+    speckle(g, w, h, 77, 500, theme === 'snow' ? ['#c9dff2', '#ffffff', '#b7d3ea'] : ['#b98a4e', '#f5dba8', '#a97b43'], 2.5);
+  }, [10, 5]);
+}
+
+function makeBlobTex() {
+  return makeTex(128, 128, (g, w, h) => {
+    const grd = g.createRadialGradient(w / 2, h / 2, 4, w / 2, h / 2, w / 2);
+    grd.addColorStop(0, 'rgba(255,255,255,1)');
+    grd.addColorStop(0.55, 'rgba(255,255,255,.85)');
+    grd.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = grd;
+    g.fillRect(0, 0, w, h);
+  });
+}
+const blobTex = makeBlobTex();
+
+const M = {
+  wood: new THREE.MeshPhongMaterial({ map: woodTex, shininess: 8, specular: 0x332211 }),
+  woodDark: new THREE.MeshPhongMaterial({ color: 0xd9482f, shininess: 12 }),
+  ice: new THREE.MeshPhongMaterial({ map: iceTex, shininess: 95, specular: 0xcdeeff, transparent: true, opacity: 0.94 }),
+  sand: new THREE.MeshPhongMaterial({ map: sandTex, shininess: 3 }),
+  stone: new THREE.MeshPhongMaterial({ map: stoneTex, shininess: 5 }),
+};
+const targetRed = new THREE.MeshPhongMaterial({ color: 0xe8412c, shininess: 35 });
+const targetDark = new THREE.MeshPhongMaterial({ color: 0x2b2523, shininess: 35 });
+const ballMat = new THREE.MeshPhongMaterial({ color: 0x343844, shininess: 70, specular: 0xaab4c8 });
+const ballBandMat = new THREE.MeshPhongMaterial({ color: 0xf0b23a, shininess: 90, specular: 0xfff0b0 });
+
+// ---------- Частицы (конфетти, пыль, искры) ----------
+class Particles {
+  constructor(sceneObj, max = 240) {
+    this.max = max;
+    this.parts = [];
+    const geo = new THREE.PlaneGeometry(1, 1);
+    const mat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+    this.mesh = new THREE.InstancedMesh(geo, mat, max);
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.frustumCulled = false;
+    this.mesh.count = 0;
+    this.mesh.renderOrder = 6;
+    this.d = new THREE.Object3D();
+    this.col = new THREE.Color();
+    for (let i = 0; i < max; i++) this.mesh.setColorAt(i, this.col.set(0xffffff));
+    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+    sceneObj.add(this.mesh);
+  }
+  burst(x, y, z, count, colors, speed = 4, life = 1, opts = {}) {
+    for (let i = 0; i < count; i++) {
+      if (this.parts.length >= this.max) this.parts.shift();
+      const a = Math.random() * Math.PI * 2;
+      const sp = speed * (0.35 + Math.random() * 0.85);
+      const upBias = opts.up ? 0.35 + Math.random() * 0.9 : (Math.random() - 0.5) * 1.2;
+      this.parts.push({
+        x: x + (Math.random() - 0.5) * 0.3,
+        y: y + (Math.random() - 0.5) * 0.3,
+        z: z + (Math.random() - 0.5) * 0.3,
+        vx: Math.cos(a) * sp,
+        vy: upBias * sp + (opts.up ? 3.2 : 0),
+        vz: Math.sin(a) * sp * 0.6,
+        rx: Math.random() * 6,
+        ry: Math.random() * 6,
+        rz: Math.random() * 6,
+        wx: (Math.random() - 0.5) * 14,
+        wy: (Math.random() - 0.5) * 14,
+        life: life * (0.6 + Math.random() * 0.6),
+        maxLife: life,
+        size: (opts.size || 0.17) * (0.6 + Math.random() * 0.8),
+        color: colors[Math.floor(Math.random() * colors.length)],
+        grav: opts.grav === undefined ? -14 : opts.grav,
+      });
+    }
+  }
+  update(dt) {
+    const parts = this.parts;
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const p = parts[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        parts.splice(i, 1);
+        continue;
+      }
+      p.vy += p.grav * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      p.rx += p.wx * dt;
+      p.ry += p.wy * dt;
+    }
+    const d = this.d;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      const s = p.size * Math.min(1, p.life / (p.maxLife * 0.4));
+      d.position.set(p.x, p.y, p.z);
+      d.rotation.set(p.rx, p.ry, p.rz);
+      d.scale.set(s * 1.5, s, s);
+      d.updateMatrix();
+      this.mesh.setMatrixAt(i, d.matrix);
+      this.mesh.setColorAt(i, this.col.set(p.color));
+    }
+    this.mesh.count = parts.length;
+    this.mesh.instanceMatrix.needsUpdate = true;
+    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+  }
+  clear() {
+    this.parts.length = 0;
+    this.mesh.count = 0;
+  }
+}
+const particles = new Particles(scene);
+
+// ---------- Окружение по теме ----------
+let envTheme = null;
+let skyMesh = null;
+function buildEnv(themeKey) {
+  if (envTheme === themeKey) return;
+  envTheme = themeKey;
+  // очистить старое окружение
+  while (envGroup.children.length) {
+    const o = envGroup.children.pop();
+    o.traverse((c) => {
+      if (c.geometry) c.geometry.dispose();
+      if (c.material) {
+        if (c.material.map && c.material.map !== blobTex) c.material.map.dispose();
+        c.material.dispose();
+      }
+    });
+  }
+  const th = THEMES[themeKey];
+  scene.fog = new THREE.Fog(th.fog, 42, 125);
+  // небо: купол с градиентной текстурой
+  const skyTex = makeTex(8, 256, (g, w, h) => {
+    const grd = g.createLinearGradient(0, 0, 0, h);
+    grd.addColorStop(0, th.skyTop);
+    grd.addColorStop(0.42, th.skyMid);
+    grd.addColorStop(0.8, th.skyBot);
+    grd.addColorStop(1, th.skyBot);
+    g.fillStyle = grd;
+    g.fillRect(0, 0, w, h);
+  });
+  skyTex.wrapS = THREE.ClampToEdgeWrapping;
+  skyTex.wrapT = THREE.ClampToEdgeWrapping;
+  skyMesh = new THREE.Mesh(new THREE.SphereGeometry(190, 24, 12), new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide, fog: false, depthWrite: false }));
+  skyMesh.renderOrder = -10;
+  envGroup.add(skyMesh);
+
+  // дальняя гладь (вода или песок)
+  const far = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), new THREE.MeshLambertMaterial({ color: th.water }));
+  far.rotation.x = -Math.PI / 2;
+  far.position.y = -0.45;
+  envGroup.add(far);
+  // земля
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(96, 46), new THREE.MeshLambertMaterial({ map: makeGroundTex(themeKey) }));
+  ground.rotation.x = -Math.PI / 2;
+  ground.position.set(0, 0, 15);
+  ground.receiveShadow = true;
+  envGroup.add(ground);
+  // льдины на воде (для снежной темы)
+  if (themeKey === 'snow') {
+    const rand = rng(97);
+    const iceMat = new THREE.MeshLambertMaterial({ color: 0xe6f4ff });
+    for (let i = 0; i < 7; i++) {
+      const fl = new THREE.Mesh(new THREE.CylinderGeometry(1.4 + rand() * 2.4, 1.7 + rand() * 2.4, 0.35, 7), iceMat);
+      fl.position.set(-34 + i * 11 + rand() * 4, -0.32, -13 - rand() * 20);
+      fl.rotation.y = rand() * 3;
+      envGroup.add(fl);
+    }
+  }
+  // горы
+  const rand = rng(themeKey === 'snow' ? 111 : themeKey === 'canyon' ? 113 : 115);
+  const mountMat = new THREE.MeshLambertMaterial({ color: th.mount, flatShading: true });
+  const capMat = new THREE.MeshLambertMaterial({ color: th.snowCap ? '#f7fbff' : '#e9d3b4', flatShading: true });
+  const capH = 0.3;
+  for (let i = 0; i < 11; i++) {
+    const x = -72 + i * 14.4 + (rand() - 0.5) * 9;
+    const z = -62 - rand() * 38;
+    const r = 7 + rand() * 8;
+    const h = 9 + rand() * 11;
+    const m = new THREE.Mesh(new THREE.ConeGeometry(r, h, 6), mountMat);
+    m.position.set(x, h / 2 - 0.6, z);
+    m.rotation.y = rand() * 3;
+    envGroup.add(m);
+    const ch = h * capH;
+    const cap = new THREE.Mesh(new THREE.ConeGeometry(r * ch / h * 1.08, ch, 6), capMat);
+    cap.position.set(x, h - ch / 2 - 0.55, z);
+    cap.rotation.y = m.rotation.y;
+    envGroup.add(cap);
+  }
+  // облака
+  const cloudMat = new THREE.SpriteMaterial({ map: blobTex, transparent: true, opacity: 0.78, depthWrite: false, fog: false });
+  const rand2 = rng(131);
+  for (let i = 0; i < 7; i++) {
+    const s = new THREE.Sprite(cloudMat);
+    s.position.set(-70 + rand2() * 140, 30 + rand2() * 14, -85 - rand2() * 45);
+    const sc = 8 + rand2() * 7;
+    s.scale.set(sc * 1.9, sc * 0.62, 1);
+    envGroup.add(s);
+  }
+}
+
+// ---------- Пушка ----------
+let cannonPivot = null;
+let barrelGroup = null;
+let muzzleFlash = null;
+let flashT = 0;
+
+function buildCannon() {
+  const woodMat = new THREE.MeshPhongMaterial({ map: woodTex, shininess: 10, specular: 0x332211 });
+  const woodDark = new THREE.MeshPhongMaterial({ color: 0x7d4f25, shininess: 8 });
+  const iron = new THREE.MeshPhongMaterial({ color: 0x33363f, shininess: 60, specular: 0x9aa4b8 });
+  const gold = new THREE.MeshPhongMaterial({ color: 0xe8b03a, shininess: 95, specular: 0xfff0b0 });
+
+  const grp = new THREE.Group();
+  grp.position.set(0, 0, 8.8);
+  cannonGroup.add(grp);
+
+  // станина
+  for (const sx of [-1, 1]) {
+    const cheek = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.8, 1.7), woodMat);
+    cheek.position.set(sx * 0.62, 0.74, 0);
+    cheek.castShadow = true;
+    cheek.receiveShadow = true;
+    grp.add(cheek);
+  }
+  const cross = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.22, 0.3), woodDark);
+  cross.position.set(0, 0.42, 0.55);
+  cross.castShadow = true;
+  grp.add(cross);
+
+  // ось и колёса
+  const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 2.3, 10), woodDark);
+  axle.rotation.z = Math.PI / 2;
+  axle.position.set(0, 0.46, 0.2);
+  axle.castShadow = true;
+  grp.add(axle);
+  const wheelGeo = new THREE.CylinderGeometry(0.48, 0.48, 0.2, 20);
+  wheelGeo.rotateZ(Math.PI / 2);
+  const hubGeo = new THREE.CylinderGeometry(0.16, 0.16, 0.24, 12);
+  hubGeo.rotateZ(Math.PI / 2);
+  for (const sx of [-1, 1]) {
+    const w = new THREE.Mesh(wheelGeo, woodMat);
+    w.position.set(sx * 1.0, 0.48, 0.2);
+    w.castShadow = true;
+    grp.add(w);
+    const hub = new THREE.Mesh(hubGeo, gold);
+    hub.position.set(sx * 1.01, 0.48, 0.2);
+    grp.add(hub);
+  }
+
+  // ствол на шарнире
+  cannonPivot = new THREE.Group();
+  cannonPivot.position.set(0, 1.2, -0.1);
+  cannonPivot.rotation.order = 'YXZ';
+  grp.add(cannonPivot);
+
+  barrelGroup = new THREE.Group();
+  barrelGroup.position.set(0, 0, -0.85);
+  cannonPivot.add(barrelGroup);
+
+  const barrelGeo = new THREE.CylinderGeometry(0.46, 0.35, 2.5, 22);
+  barrelGeo.rotateX(Math.PI / 2); // толстый казённик назад (+Z), дуло вперёд (-Z)
+  const barrel = new THREE.Mesh(barrelGeo, iron);
+  barrel.castShadow = true;
+  barrelGroup.add(barrel);
+
+  // золотые кольца
+  for (const [z, r] of [[0.42, 0.45], [0.05, 0.43], [-0.55, 0.4], [-1.32, 0.37]]) {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 0.055, 8, 24), gold);
+    ring.position.z = z;
+    barrelGroup.add(ring);
+  }
+  // казённик-набалдашник
+  const breach = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 10), gold);
+  breach.position.set(0, 0, 1.32);
+  barrelGroup.add(breach);
+  // тёмное дуло
+  const bore = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.06, 16), new THREE.MeshBasicMaterial({ color: 0x0a0b0e }));
+  bore.rotation.x = Math.PI / 2;
+  bore.position.set(0, 0, -1.24);
+  barrelGroup.add(bore);
+
+  // вспышка выстрела
+  const flashMat = new THREE.SpriteMaterial({ map: blobTex, color: 0xffd27a, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+  muzzleFlash = new THREE.Sprite(flashMat);
+  muzzleFlash.position.set(0, 0, -1.7);
+  muzzleFlash.scale.set(2.4, 2.4, 1);
+  barrelGroup.add(muzzleFlash);
+
+  cannonPivot.rotation.x = 0.22;
+  return grp;
+}
+buildCannon();
+
+// ---------- Физика ----------
+let world = null;
+let physGround, physBlock, physBall;
+const densities = { wood: 2.1, woodDark: 0.9, ice: 1.9, sand: 2.8, stone: 3.2 };
+
+function createWorld() {
+  world = new CANNON.World({ gravity: new CANNON.Vec3(0, GRAVITY, 0) });
+  world.broadphase = new CANNON.SAPBroadphase(world);
+  world.allowSleep = true;
+  world.solver.iterations = 12;
+  world.solver.tolerance = 0.002;
+  world.defaultContactMaterial.friction = 0.55;
+  world.defaultContactMaterial.restitution = 0.02;
+
+  physGround = new CANNON.Material('ground');
+  physBlock = new CANNON.Material('block');
+  physBall = new CANNON.Material('ball');
+
+  world.addContactMaterial(new CANNON.ContactMaterial(physGround, physBlock, { friction: 0.85, restitution: 0.02 }));
+  world.addContactMaterial(new CANNON.ContactMaterial(physBlock, physBlock, { friction: 0.7, restitution: 0.02 }));
+  world.addContactMaterial(new CANNON.ContactMaterial(physBall, physBlock, { friction: 0.3, restitution: 0.12 }));
+  world.addContactMaterial(new CANNON.ContactMaterial(physBall, physGround, { friction: 0.5, restitution: 0.25 }));
+
+  const groundBody = new CANNON.Body({ mass: 0, material: physGround, shape: new CANNON.Plane() });
+  groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+  groundBody.kind = 'ground';
+  world.addBody(groundBody);
+}
+
+// ---------- Состояние игры ----------
+const S = {
+  screen: 'menu', // menu | playing | pause | win | fail
+  levelIdx: 0,
+  ammo: 0,
+  destroyed: 0,
+  targetsTotal: 0,
+  blocks: [],
+  bonds: [],
+  targets: [],
+  projectiles: [],
+  aimPoint: new THREE.Vector3(0, 3.2, AIM_PLANE_Z),
+  aiming: false,
+  pointerId: null,
+  cooldown: 0,
+  recoil: 0,
+  shake: 0,
+  time: 0,
+  winAt: -1,
+  failAt: -1,
+  hintT: 0,
+  lastCrack: -1,
+};
+
+let inPrestep = false;
+const pendingKills = [];
+const pendingBlasts = [];
+
+// ---------- Предметы сцены ----------
+const ballGeo = new THREE.SphereGeometry(0.42, 18, 14);
+const bandGeo = new THREE.TorusGeometry(0.425, 0.055, 8, 22);
+const manParts = {
+  bodyGeo: new THREE.CapsuleGeometry(0.145, 0.2, 4, 10),
+  headGeo: new THREE.SphereGeometry(0.14, 14, 12),
+  bandGeo: new THREE.TorusGeometry(0.132, 0.036, 8, 16),
+  armGeo: new THREE.CapsuleGeometry(0.052, 0.14, 3, 8),
+  legGeo: new THREE.CapsuleGeometry(0.06, 0.1, 3, 8),
+};
+
+function makeTarget(x, feetY, z, idx) {
+  const group = new THREE.Group();
+  const body = new THREE.Mesh(manParts.bodyGeo, targetRed);
+  body.position.y = -0.03;
+  group.add(body);
+  const head = new THREE.Mesh(manParts.headGeo, targetDark);
+  head.position.y = 0.21;
+  group.add(head);
+  const band = new THREE.Mesh(manParts.bandGeo, targetRed);
+  band.rotation.x = Math.PI / 2;
+  band.position.y = 0.225;
+  group.add(band);
+  for (const sx of [-1, 1]) {
+    const arm = new THREE.Mesh(manParts.armGeo, targetRed);
+    arm.position.set(sx * 0.19, 0.0, 0);
+    arm.rotation.z = sx * 0.45;
+    group.add(arm);
+    const leg = new THREE.Mesh(manParts.legGeo, targetRed);
+    leg.position.set(sx * 0.08, -0.26, 0);
+    group.add(leg);
+  }
+  group.traverse((o) => {
+    if (o.isMesh) {
+      o.castShadow = true;
+    }
+  });
+  structGroup.add(group);
+
+  const b = new CANNON.Body({
+    mass: 0.42,
+    material: physBlock,
+    shape: new CANNON.Cylinder(0.16, 0.16, 0.56, 8),
+    position: new CANNON.Vec3(x, feetY + 0.29, z),
+    linearDamping: 0.12,
+    angularDamping: 0.9,
+    allowSleep: true,
+    sleepSpeedLimit: 0.22,
+    sleepTimeLimit: 0.4,
+  });
+  b.kind = 'target';
+  world.addBody(b);
+
+  const t = { body: b, group, alive: true, startY: feetY + 0.29, idx };
+  b.addEventListener('collide', (e) => {
+    if (!t.alive || t.dying || inPrestep) return;
+    const other = e.body;
+    if (other.kind === 'ball') {
+      t.dying = true;
+      pendingKills.push(t);
+      return;
+    }
+    if (other.kind === 'block' || other.kind === 'target') {
+      const v = Math.abs(e.contact.getImpactVelocityAlongNormal());
+      if (v > 2.3) {
+        t.dying = true;
+        pendingKills.push(t);
+      }
+    }
+  });
+  return t;
+}
+
+function addBlock(b) {
+  const geo = new THREE.BoxGeometry(b.w, b.h, b.d);
+  const mesh = new THREE.Mesh(geo, M[b.mat] || M.wood);
+  mesh.position.set(b.x, b.y, b.z);
+  if (b.rot) mesh.rotation.set(b.rot.x || 0, b.rot.y || 0, b.rot.z || 0);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  structGroup.add(mesh);
+
+  const body = new CANNON.Body({
+    mass: (densities[b.mat] || 2) * b.w * b.h * b.d,
+    material: physBlock,
+    shape: new CANNON.Box(new CANNON.Vec3(b.w / 2, b.h / 2, b.d / 2)),
+    position: new CANNON.Vec3(b.x, b.y, b.z),
+    linearDamping: 0.03,
+    angularDamping: 0.12,
+    allowSleep: true,
+    sleepSpeedLimit: 0.28,
+    sleepTimeLimit: 0.4,
+  });
+  if (b.rot) body.quaternion.setFromEuler(b.rot.x || 0, b.rot.y || 0, b.rot.z || 0);
+  body.kind = 'block';
+  world.addBody(body);
+  return { body, mesh, mat: b.mat, data: b };
+}
+
+function clearLevel() {
+  for (const b of S.bonds) if (world) world.removeConstraint(b.c);
+  for (const bl of S.blocks) if (world) world.removeBody(bl.body);
+  for (const t of S.targets) if (world) world.removeBody(t.body);
+  for (const p of S.projectiles) {
+    if (world) world.removeBody(p.body);
+    if (p.mesh.parent) p.mesh.parent.remove(p.mesh);
+  }
+  while (structGroup.children.length) {
+    const c = structGroup.children.pop();
+    c.traverse((o) => {
+      if (o.geometry && o.geometry !== ballGeo && o.geometry !== bandGeo && !Object.values(manParts).includes(o.geometry)) o.geometry.dispose();
+    });
+  }
+  S.bonds = [];
+  S.blocks = [];
+  S.targets = [];
+  S.projectiles = [];
+  world = null;
+  particles.clear();
+}
+
+function loadLevel(idx, mode) {
+  clearLevel();
+  S.levelIdx = clamp(idx, 0, LEVELS.length - 1);
+  const lvl = LEVELS[S.levelIdx];
+  buildEnv(lvl.theme);
+  createWorld();
+  const built = lvl.build();
+
+  // блоки
+  for (const b of built.blocks) S.blocks.push(addBlock(b));
+
+  // связи между касающимися блоками: блоки «склеиваются» по площади контакта
+  const pairs = [];
+  const overlap = (delta, ha, hb) => ha + hb - Math.abs(delta);
+  for (let i = 0; i < S.blocks.length; i++) {
+    const a = S.blocks[i].data;
+    if (a.rot) continue;
+    for (let j = i + 1; j < S.blocks.length; j++) {
+      const b = S.blocks[j].data;
+      if (b.rot) continue;
+      const ox = overlap(a.x - b.x, a.w / 2, b.w / 2);
+      const oy = overlap(a.y - b.y, a.h / 2, b.h / 2);
+      const oz = overlap(a.z - b.z, a.d / 2, b.d / 2);
+      if (ox < -BOND_GAP || oy < -BOND_GAP || oz < -BOND_GAP) continue;
+      const mn = Math.min(ox, oy, oz);
+      if (mn > BOND_OVERLAP) continue; // слишком глубокое взаимное проникновение — не контакт
+      // соприкасаются по одной оси, а по двум другим реально перекрываются
+      const area = Math.max(0, ox) * Math.max(0, oy) + Math.max(0, oy) * Math.max(0, oz) + Math.max(0, ox) * Math.max(0, oz);
+      const sum = ox + oy + oz;
+      pairs.push({ i, j, score: area - mn * 0.3 + sum * 0.05 });
+    }
+  }
+  pairs.sort((p, q) => q.score - p.score);
+  const perBlock = new Int16Array(S.blocks.length);
+  const MAX_BONDS = 210;
+  const PER_BLOCK = 6;
+  for (const cand of pairs) {
+    if (S.bonds.length >= MAX_BONDS) break;
+    if (perBlock[cand.i] >= PER_BLOCK || perBlock[cand.j] >= PER_BLOCK) continue;
+    const A = S.blocks[cand.i];
+    const B = S.blocks[cand.j];
+    let c;
+    try {
+      c = new CANNON.LockConstraint(A.body, B.body, { maxForce: 1e7 });
+    } catch (e) {
+      continue;
+    }
+    world.addConstraint(c);
+    S.bonds.push({ c, a: A.body, b: B.body, mat: A.mat });
+    perBlock[cand.i]++;
+    perBlock[cand.j]++;
+  }
+
+  // человечки
+  built.targets.forEach((t, i) => S.targets.push(makeTarget(t.x, t.y, t.z, i)));
+
+  S.ammo = lvl.ammo;
+  S.destroyed = 0;
+  S.targetsTotal = S.targets.length;
+  S.cooldown = 0;
+  S.winAt = -1;
+  S.failAt = -1;
+  S.recoil = 0;
+  S.shake = 0;
+  S.aiming = false;
+  S.aimPoint.set(0, 3.2, AIM_PLANE_Z);
+  aimCannonAt(S.aimPoint);
+  reticle.visible = false;
+  trajectory.visible = false;
+  // дать конструкции устояться до старта
+  inPrestep = true;
+  for (let i = 0; i < 26; i++) world.step(1 / 60);
+  inPrestep = false;
+  pendingKills.length = 0;
+  pendingBlasts.length = 0;
+
+  if (mode !== 'menu') $('hud').classList.remove('hidden');
+  updateHud();
+}
+
+// ---------- Цели (прицел, траектория) ----------
+const reticle = new THREE.Group();
+{
+  const rm = new THREE.MeshBasicMaterial({ color: 0xff2b2b, depthTest: false, transparent: true, opacity: 0.95 });
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.065, 8, 28), rm);
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(0.1, 10, 8), rm);
+  const b1 = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.055, 0.055), rm);
+  const b2 = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.86, 0.055), rm);
+  ring.renderOrder = 20;
+  dot.renderOrder = 20;
+  b1.renderOrder = 20;
+  b2.renderOrder = 20;
+  reticle.add(ring, dot, b1, b2);
+  reticle.visible = false;
+  scene.add(reticle);
+}
+const trajectory = new THREE.InstancedMesh(
+  new THREE.SphereGeometry(0.085, 8, 6),
+  new THREE.MeshBasicMaterial({ color: 0xfff1a0, transparent: true, opacity: 0.9, depthTest: false }),
+  TRAJ_N
+);
+trajectory.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+trajectory.frustumCulled = false;
+trajectory.renderOrder = 19;
+trajectory.visible = false;
+scene.add(trajectory);
+const trajDummy = new THREE.Object3D();
+const tmpV1 = new THREE.Vector3();
+
+function computeShot(target) {
+  cannonGroup.updateMatrixWorld(true);
+  const start = new THREE.Vector3(0, 0, -2.05);
+  cannonPivot.localToWorld(start);
+  const flight = Math.max(0.15, start.distanceTo(target) / SHOT_SPEED);
+  const vel = target.clone().sub(start).divideScalar(flight);
+  vel.y += -0.5 * GRAVITY * flight;
+  return { start, vel, flight };
+}
+
+function aimCannonAt(target) {
+  const dx = target.x - 0;
+  const dy = target.y - 1.2;
+  const dz = target.z - 8.7;
+  const len = Math.hypot(dx, dy, dz) || 1;
+  cannonPivot.rotation.y = Math.atan2(-dx, -dz);
+  cannonPivot.rotation.x = clamp(Math.asin(dy / len), -0.5, 1.1);
+}
+
+function updateTrajectory() {
+  const { start, vel, flight } = computeShot(S.aimPoint);
+  for (let i = 0; i < TRAJ_N; i++) {
+    const t = ((i + 1) / TRAJ_N) * flight * 0.94;
+    trajDummy.position.set(
+      start.x + vel.x * t,
+      start.y + vel.y * t + 0.5 * GRAVITY * t * t,
+      start.z + vel.z * t
+    );
+    const s = 1 - (i / TRAJ_N) * 0.45;
+    trajDummy.scale.setScalar(s);
+    trajDummy.rotation.set(0, 0, 0);
+    trajDummy.updateMatrix();
+    trajectory.setMatrixAt(i, trajDummy.matrix);
+  }
+  trajectory.instanceMatrix.needsUpdate = true;
+}
+
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+function aimFromPointer(e) {
+  const r = canvas.getBoundingClientRect();
+  ndc.x = ((e.clientX - r.left) / r.width) * 2 - 1;
+  ndc.y = -((e.clientY - r.top) / r.height) * 2 + 1;
+  raycaster.setFromCamera(ndc, camera);
+  const o = raycaster.ray.origin;
+  const d = raycaster.ray.direction;
+  if (d.z >= -0.02) return false;
+  const t = (AIM_PLANE_Z - o.z) / d.z;
+  if (t <= 0) return false;
+  const x = clamp(o.x + d.x * t, -5.2, 5.2);
+  const y = clamp(o.y + d.y * t, 0.12, 11.5);
+  S.aimPoint.set(x, y, AIM_PLANE_Z);
+  return true;
+}
+
+// ---------- Выстрел и разрушение ----------
+function shoot(target) {
+  if (S.screen !== 'playing' || S.cooldown > 0 || S.ammo <= 0) return false;
+  S.ammo--;
+  S.cooldown = SHOT_COOLDOWN;
+  S.failAt = -1;
+  updateHud();
+
+  sfx.shoot();
+  S.recoil = 1;
+  S.shake = Math.max(S.shake, 0.1);
+  flashT = 0.12;
+
+  aimCannonAt(target);
+  const { start, vel } = computeShot(target);
+
+  const body = new CANNON.Body({
+    mass: 12,
+    material: physBall,
+    shape: new CANNON.Sphere(0.42),
+    position: new CANNON.Vec3(start.x, start.y, start.z),
+    linearDamping: 0.008,
+    angularDamping: 0.05,
+  });
+  body.velocity.set(vel.x, vel.y, vel.z);
+  body.angularVelocity.set(3, 1.5, 0.5);
+  body.allowSleep = false;
+  body.kind = 'ball';
+
+  const mesh = new THREE.Group();
+  const sphere = new THREE.Mesh(ballGeo, ballMat);
+  sphere.castShadow = true;
+  mesh.add(sphere);
+  const band = new THREE.Mesh(bandGeo, ballBandMat);
+  band.rotation.x = Math.PI / 2;
+  mesh.add(band);
+  mesh.position.copy(start);
+  structGroup.add(mesh);
+
+  const proj = { body, mesh, age: 0, hitAt: null, hits: 0 };
+  body.pl = proj;
+  body.addEventListener('collide', onBallCollide);
+  S.projectiles.push(proj);
+  world.addBody(body);
+
+  if (S.hintT > 0) {
+    S.hintT = 0;
+    $('hint').classList.remove('show');
+  }
+  return true;
+}
+
+function onBallCollide(e) {
+  const proj = e.target.pl;
+  if (!proj || proj.hits >= 4 || inPrestep) return;
+  const other = e.body;
+  const c = e.contact;
+  const iv = Math.abs(c.getImpactVelocityAlongNormal());
+  if (proj.hits > 0 && iv < 2.2) return;
+
+  const pt = new THREE.Vector3(c.bi.position.x + c.ri.x, c.bi.position.y + c.ri.y, c.bi.position.z + c.ri.z);
+  const matKey = other.matKey || (other.kind === 'block' ? 'wood' : null);
+  proj.hits++;
+  if (proj.hits === 1) proj.hitAt = S.time;
+
+  sfx.hit(matKey || 'sand');
+  S.shake = Math.max(S.shake, 0.13);
+  const dust = matKey === 'ice' ? [0xffffff, 0xcdeeff, 0x9fd4f5] : matKey === 'wood' || matKey === 'woodDark' ? [0xd9a05f, 0x8a5a2b, 0xf0c890] : [0xd9b06c, 0xb98a4e, 0xe8d3b0];
+  particles.burst(pt.x, pt.y, pt.z, 9, dust, 3.6, 0.55, { size: 0.13, grav: -9 });
+
+  pendingBlasts.push({ pt, big: proj.hits === 1 });
+  if (proj.hits === 1) sfx.collapse();
+}
+
+// Всё, что меняет состав мира (удаление тел и связей), делаем ПОСЛЕ шага физики.
+function processPending() {
+  while (pendingKills.length) {
+    const t = pendingKills.shift();
+    killTarget(t);
+  }
+  while (pendingBlasts.length) {
+    const b = pendingBlasts.shift();
+    blast(b.pt, b.big);
+  }
+}
+
+const bTmp = new CANNON.Vec3();
+const bTmp2 = new CANNON.Vec3();
+function breakBond(i) {
+  const b = S.bonds[i];
+  if (world) world.removeConstraint(b.c);
+  S.bonds.splice(i, 1);
+  if (S.time - S.lastCrack > 0.1) {
+    S.lastCrack = S.time;
+    sfx.crack(b.mat);
+  }
+}
+
+function blast(point, big) {
+  if (!world) return;
+  // рвём связи рядом с точкой удара
+  const R = big ? IMPACT_BOND_RADIUS : IMPACT_BOND_RADIUS * 0.72;
+  for (let i = S.bonds.length - 1; i >= 0; i--) {
+    const b = S.bonds[i];
+    b.a.pointToWorldFrame(b.c.pivotA, bTmp);
+    const dx = bTmp.x - point.x;
+    const dy = bTmp.y - point.y;
+    const dz = bTmp.z - point.z;
+    if (dx * dx + dy * dy + dz * dz < R * R) {
+      b.a.wakeUp();
+      b.b.wakeUp();
+      breakBond(i);
+    }
+  }
+  // толкаем блоки и человечков ударной волной
+  const PW = big ? 1 : 0.45;
+  for (const bl of S.blocks) {
+    const body = bl.body;
+    const dx = body.position.x - point.x;
+    const dy = body.position.y - point.y;
+    const dz = body.position.z - point.z;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > BLAST_RADIUS * BLAST_RADIUS) continue;
+    const d = Math.sqrt(d2);
+    const f = (1 - d / BLAST_RADIUS) * PW;
+    const inv = 1 / Math.max(0.4, d);
+    const k = body.mass * 8.5 * f;
+    body.wakeUp();
+    const ox = (Math.random() - 0.5) * 0.3;
+    const oy = (Math.random() - 0.5) * 0.3;
+    const oz = (Math.random() - 0.5) * 0.3;
+    body.applyImpulse(new CANNON.Vec3(dx * inv * k, (dy * inv + 0.4) * k, dz * inv * k - 0.25 * k), new CANNON.Vec3(ox, oy, oz));
+  }
+  for (const t of S.targets) {
+    if (!t.alive) continue;
+    const body = t.body;
+    const dx = body.position.x - point.x;
+    const dy = body.position.y - point.y;
+    const dz = body.position.z - point.z;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > 2.7 * 2.7) continue;
+    const d = Math.sqrt(d2);
+    const f = (1 - d / 2.7) * PW;
+    const inv = 1 / Math.max(0.4, d);
+    const k = body.mass * 16 * f;
+    body.wakeUp();
+    body.applyImpulse(new CANNON.Vec3(dx * inv * k, (dy * inv + 0.7) * k, dz * inv * k), new CANNON.Vec3(0, 0, 0));
+  }
+}
+
+function killTarget(t) {
+  if (!t.alive) return;
+  t.alive = false;
+  t.dying = false;
+  S.destroyed++;
+  const p = t.body.position;
+  if (world) world.removeBody(t.body);
+  t.group.visible = false;
+  particles.burst(p.x, p.y + 0.15, p.z, 16, [0xe8412c, 0xff6b4a, 0x2b2523, 0xffd23f, 0xffffff], 5, 1.0, { up: true, size: 0.15 });
+  sfx.pop();
+  S.shake = Math.max(S.shake, 0.07);
+  updateHud();
+}
+
+function removeBlock(i) {
+  const bl = S.blocks[i];
+  for (let j = S.bonds.length - 1; j >= 0; j--) {
+    const b = S.bonds[j];
+    if (b.a === bl.body || b.b === bl.body) {
+      if (world) world.removeConstraint(b.c);
+      S.bonds.splice(j, 1);
+    }
+  }
+  if (world) world.removeBody(bl.body);
+  structGroup.remove(bl.mesh);
+  bl.mesh.geometry.dispose();
+  S.blocks.splice(i, 1);
+}
+
+function removeProjectile(i) {
+  const p = S.projectiles[i];
+  if (world) world.removeBody(p.body);
+  if (p.mesh.parent) p.mesh.parent.remove(p.mesh);
+  S.projectiles.splice(i, 1);
+}
+
+function updatePlaying(dt) {
+  S.cooldown = Math.max(0, S.cooldown - dt);
+
+  // связи: растянулись или резко разошлись — рвём
+  for (let i = S.bonds.length - 1; i >= 0; i--) {
+    const b = S.bonds[i];
+    const a = b.a;
+    const c = b.b;
+    if (a.sleepState === CANNON.Body.SLEEPING && c.sleepState === CANNON.Body.SLEEPING) continue;
+    a.pointToWorldFrame(b.c.pivotA, bTmp);
+    c.pointToWorldFrame(b.c.pivotB, bTmp2);
+    const sx = bTmp.x - bTmp2.x;
+    const sy = bTmp.y - bTmp2.y;
+    const sz = bTmp.z - bTmp2.z;
+    const stretch = Math.hypot(sx, sy, sz);
+    const dvx = a.velocity.x - c.velocity.x;
+    const dvy = a.velocity.y - c.velocity.y;
+    const dvz = a.velocity.z - c.velocity.z;
+    const rel = Math.hypot(dvx, dvy, dvz);
+    const avx = a.angularVelocity.x - c.angularVelocity.x;
+    const avy = a.angularVelocity.y - c.angularVelocity.y;
+    const avz = a.angularVelocity.z - c.angularVelocity.z;
+    const av = Math.hypot(avx, avy, avz);
+    if (stretch > BREAK_STRETCH || rel > BREAK_SPEED || av > 9) {
+      a.wakeUp();
+      c.wakeUp();
+      breakBond(i);
+    }
+  }
+
+  // синхронизация мешей с физикой
+  for (const bl of S.blocks) {
+    bl.mesh.position.copy(bl.body.position);
+    bl.mesh.quaternion.copy(bl.body.quaternion);
+  }
+  for (const p of S.projectiles) {
+    p.mesh.position.copy(p.body.position);
+    p.mesh.quaternion.copy(p.body.quaternion);
+  }
+  for (const t of S.targets) {
+    if (!t.alive) continue;
+    t.group.position.copy(t.body.position);
+    t.group.quaternion.copy(t.body.quaternion);
+  }
+
+  // упавшие блоки убираем
+  for (let i = S.blocks.length - 1; i >= 0; i--) {
+    const p = S.blocks[i].body.position;
+    if (p.y < -14 || Math.abs(p.x) > 32 || p.z > 45 || p.z < -45) removeBlock(i);
+  }
+
+  // человечки: падение с высоты или слишком быстрый полёт
+  for (const t of S.targets) {
+    if (!t.alive) continue;
+    const b = t.body;
+    const speed = b.velocity.length();
+    if (b.position.y < t.startY - TARGET_DROP || b.position.y < -2 || speed > 6.2) killTarget(t);
+  }
+
+  // снаряды: убираем, когда отработали
+  for (let i = S.projectiles.length - 1; i >= 0; i--) {
+    const p = S.projectiles[i];
+    p.age += dt;
+    const slow = p.body.velocity.length() < 0.6;
+    const done = p.age > 4.5 || p.body.position.y < -10 || (p.hitAt !== null && S.time - p.hitAt > (slow ? 0.25 : 1.5));
+    if (done) removeProjectile(i);
+  }
+
+  // победа
+  if (S.destroyed >= S.targetsTotal && S.winAt < 0) {
+    S.winAt = 0.85;
+    S.failAt = -1;
+    celebrate();
+  }
+  if (S.winAt > 0) {
+    S.winAt -= dt;
+    if (S.winAt <= 0) winLevel();
+    return;
+  }
+
+  // поражение: снаряды кончились, снаряды в полёте закончились, а цели живы
+  if (S.destroyed < S.targetsTotal && S.ammo === 0 && S.projectiles.length === 0) {
+    if (S.failAt < 0) S.failAt = 1.4;
+  } else if (S.destroyed < S.targetsTotal && (S.ammo > 0 || S.projectiles.length > 0)) {
+    S.failAt = -1;
+  }
+  if (S.failAt > 0) {
+    S.failAt -= dt;
+    if (S.failAt <= 0) failLevel();
+  }
+}
+
+function celebrate() {
+  sfx.win();
+  const colors = [0xffd23f, 0xff5a5a, 0x4fa8ff, 0x7be07b, 0xff7be0, 0xffffff, 0xff9f1c];
+  for (let i = 0; i < 3; i++) {
+    particles.burst(-1.6 + i * 1.6, 6.2 + i * 0.4, 0.6, 26, colors, 8.5, 2.6, { up: true, size: 0.2, grav: -8 });
+  }
+  // фонтанчики у земли
+  particles.burst(-2.4, 0.4, 1.0, 16, colors, 7, 1.8, { up: true, size: 0.18, grav: -10 });
+  particles.burst(2.4, 0.4, 1.0, 16, colors, 7, 1.8, { up: true, size: 0.18, grav: -10 });
+}
+
+// ---------- Итоги уровня ----------
+function starsFor(lvl) {
+  const left = S.ammo;
+  if (left >= Math.ceil(lvl.ammo * 0.5)) return 3;
+  if (left >= Math.ceil(lvl.ammo * 0.2)) return 2;
+  return 1;
+}
+
+function winLevel() {
+  S.screen = 'win';
+  S.winAt = -1;
+  const lvl = LEVELS[S.levelIdx];
+  const stars = starsFor(lvl);
+  const score = S.targetsTotal * 100 + S.ammo * 60 + stars * 150 + lvl.id * 100;
+
+  save.stars[lvl.id] = Math.max(save.stars[lvl.id] || 0, stars);
+  save.unlocked = Math.max(save.unlocked, Math.min(LEVELS.length, lvl.id + 1));
+  const entry = {
+    id: Date.now() + '-' + Math.floor(Math.random() * 1000),
+    name: save.name || 'Стрелок',
+    score,
+    level: lvl.id,
+    levelName: lvl.name,
+    date: new Date().toISOString().slice(0, 10),
+  };
+  save.scores.push(entry);
+  save.scores.sort((a, b) => b.score - a.score);
+  save.scores = save.scores.slice(0, 10);
+  save.lastEntryId = entry.id;
+  persist();
+
+  $('winTitle').textContent = lvl.id === LEVELS.length && stars === 3 ? 'Ледяной дворец пал!' : 'В щепки!';
+  $('winStars').innerHTML = starsHtml(stars, true);
+  $('winScore').textContent = score;
+  $('winKilled').textContent = `${S.destroyed}/${S.targetsTotal}`;
+  $('winAmmo').textContent = S.ammo;
+  $('nameInput').value = save.name || '';
+  $('nextBtn').textContent = lvl.id < LEVELS.length ? '▶ Следующий уровень' : '▶ Начать с первого уровня';
+  renderTop($('winTop'), entry.id, 5);
+  updateMenuBest();
+  showOverlay('win');
+  updatePauseSoundBtn();
+}
+
+function failLevel() {
+  S.screen = 'fail';
+  S.failAt = -1;
+  sfx.fail();
+  const left = S.targetsTotal - S.destroyed;
+  $('failText').textContent = `Осталось сбить человечков: ${left}`;
+  if (ADS_ENABLED) {
+    $('adAmmoBtn').style.display = '';
+  } else {
+    $('adAmmoBtn').style.display = 'none';
+  }
+  showOverlay('fail');
+}
+
+// ---------- Интерфейс ----------
+const OVERLAYS = ['menu', 'levels', 'howto', 'top', 'pause', 'win', 'fail', 'adModal'];
+function showOverlay(id) {
+  for (const o of ['err', ...OVERLAYS]) $(o).classList.toggle('hidden', o !== id);
+  const hudOn = S.screen === 'playing';
+  $('hud').classList.toggle('hidden', !hudOn);
+}
+function hideOverlays() {
+  for (const o of OVERLAYS) $(o).classList.add('hidden');
+}
+
+function starsHtml(n, big) {
+  let html = '';
+  for (let i = 0; i < 3; i++) html += i < n ? '<span class="on">★</span>' : '★';
+  return html;
+}
+
+function updateHud() {
+  if (!LEVELS[S.levelIdx]) return;
+  $('ammo').textContent = S.ammo;
+  $('lvlNum').textContent = S.levelIdx + 1;
+  $('menCount').textContent = `${S.destroyed}/${S.targetsTotal}`;
+  const dots = $('dots');
+  let dh = '';
+  for (let i = 0; i < LEVELS.length; i++) {
+    const done = (save.stars[i + 1] || 0) > 0;
+    dh += `<i class="${i === S.levelIdx ? 'cur' : done ? 'done' : ''}"></i>`;
+  }
+  dots.innerHTML = dh;
+  const hint = $('hint');
+  if (S.screen === 'playing' && S.hintT > 0) hint.classList.add('show');
+  else hint.classList.remove('show');
+}
+
+function renderTop(el, highlightId, limit) {
+  el.innerHTML = '';
+  const list = limit ? save.scores.slice(0, limit) : save.scores;
+  if (!list.length) {
+    const d = document.createElement('div');
+    d.className = 'top-empty';
+    d.textContent = 'Пока пусто. Пройди уровень — и ты в таблице!';
+    el.appendChild(d);
+    return;
+  }
+  list.forEach((s, i) => {
+    const row = document.createElement('div');
+    row.className = 'top-row' + (s.id === highlightId ? ' me' : '');
+    const place = document.createElement('span');
+    place.className = 'place';
+    place.textContent = i + 1;
+    const name = document.createElement('span');
+    name.className = 'tname';
+    name.textContent = s.name || 'Стрелок';
+    const lvl = document.createElement('span');
+    lvl.className = 'tlvl';
+    lvl.textContent = `ур. ${s.level}`;
+    const sc = document.createElement('span');
+    sc.className = 'tscore';
+    sc.textContent = s.score;
+    row.append(place, name, lvl, sc);
+    el.appendChild(row);
+  });
+}
+
+function renderLevels() {
+  const box = $('levelsList');
+  box.innerHTML = '';
+  LEVELS.forEach((lvl, i) => {
+    const unlocked = i < save.unlocked;
+    const st = save.stars[lvl.id] || 0;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'level-card' + (unlocked ? '' : ' locked');
+    btn.innerHTML =
+      `<span class="num">${unlocked ? lvl.id : '🔒'}</span>` +
+      `<span class="info"><b>${lvl.name}</b><span>${lvl.ammo} снарядов · ${COUNTS[i]} человечков</span></span>` +
+      `<span class="lstars">${starsHtml(st)}</span>`;
+    btn.addEventListener('click', () => {
+      sfx.click();
+      if (!unlocked) {
+        toast('Уровень закрыт. Пройди предыдущий!');
+        return;
+      }
+      startLevel(i);
+    });
+    box.appendChild(btn);
+  });
+}
+
+function updateMenuBest() {
+  const best = save.scores.length ? save.scores[0].score : 0;
+  $('bestMenu').innerHTML = `🏆 Рекорд: <b>${best}</b>`;
+}
+
+function updatePauseSoundBtn() {
+  $('pauseSoundBtn').textContent = sfx.enabled ? '🔊 Звук: вкл' : '🔇 Звук: выкл';
+  $('soundBtn').textContent = sfx.enabled ? '🔊' : '🔇';
+  $('soundBtn').setAttribute('aria-label', sfx.enabled ? 'Звук включён' : 'Звук выключен');
+}
+
+function toggleSound() {
+  sfx.enabled = !sfx.enabled;
+  save.sound = sfx.enabled;
+  persist();
+  updatePauseSoundBtn();
+  if (sfx.enabled) {
+    sfx.init();
+    sfx.resume();
+    sfx.click();
+  }
+}
+
+let toastTimer = 0;
+function toast(text) {
+  const el = $('toast');
+  el.textContent = text;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+}
+
+async function doShare(text) {
+  const url = location.href.split('?')[0].split('#')[0];
+  const full = `${text} ${url}`;
+  try {
+    if (navigator.share) {
+      await navigator.share({ title: 'В ЩЕПКИ! 3D', text, url });
+      return;
+    }
+  } catch (e) {
+    // пользователь закрыл окно — покажем запасной вариант
+  }
+  try {
+    await navigator.clipboard.writeText(full);
+    toast('Ссылка и текст скопированы — вставляй в чат или соцсеть');
+  } catch (e) {
+    toast(`Ссылка: ${url}`);
+  }
+}
+
+// ---------- Управление игрой ----------
+const COUNTS = LEVELS.map((l) => l.build().targets.length);
+
+function startLevel(idx) {
+  S.screen = 'playing';
+  loadLevel(idx, 'play');
+  hideOverlays();
+  $('hud').classList.remove('hidden');
+  S.hintT = 3.6;
+  updateHud();
+  sfx.init();
+  sfx.resume();
+}
+
+function goMenu() {
+  S.screen = 'menu';
+  loadLevel(Math.min(save.unlocked - 1, LEVELS.length - 1), 'menu');
+  $('hud').classList.add('hidden');
+  $('hint').classList.remove('show');
+  showOverlay('menu');
+  updateMenuBest();
+  updatePauseSoundBtn();
+}
+
+function pauseGame() {
+  if (S.screen !== 'playing') return;
+  S.screen = 'pause';
+  S.aiming = false;
+  showOverlay('pause');
+  updatePauseSoundBtn();
+}
+function resumeGame() {
+  if (S.screen !== 'pause') return;
+  S.screen = 'playing';
+  hideOverlays();
+  $('hud').classList.remove('hidden');
+}
+
+function watchAd() {
+  if (!ADS_ENABLED) {
+    toast('Реклама отключена');
+    return;
+  }
+  showOverlay('adModal');
+}
+function grantAdReward() {
+  if (S.screen !== 'fail') {
+    hideOverlays();
+    return;
+  }
+  S.ammo += 2;
+  S.failAt = -1;
+  S.screen = 'playing';
+  hideOverlays();
+  $('hud').classList.remove('hidden');
+  updateHud();
+  toast('+2 снаряда! Ещё есть шанс');
+}
+
+// кнопки меню
+$('playBtn').addEventListener('click', () => {
+  sfx.init();
+  sfx.resume();
+  sfx.click();
+  startLevel(Math.min(save.unlocked - 1, LEVELS.length - 1));
+});
+$('levelsBtn').addEventListener('click', () => {
+  sfx.click();
+  renderLevels();
+  showOverlay('levels');
+});
+$('topBtn').addEventListener('click', () => {
+  sfx.click();
+  renderTop($('topList'), null);
+  showOverlay('top');
+});
+$('howBtn').addEventListener('click', () => {
+  sfx.click();
+  showOverlay('howto');
+});
+$('soundBtn').addEventListener('click', toggleSound);
+$('shareBtn').addEventListener('click', () => {
+  sfx.click();
+  const best = save.scores.length ? save.scores[0].score : 0;
+  doShare(best ? `Мой рекорд в «В ЩЕПКИ! 3D» — ${best} очков. Сможешь больше?` : 'Играю в «В ЩЕПКИ! 3D» — разрушаю башни из пушки. Попробуй!');
+});
+document.querySelectorAll('.close-x').forEach((b) => {
+  b.addEventListener('click', () => {
+    sfx.click();
+    showOverlay('menu');
+  });
+});
+
+// пауза
+$('pauseBtn').addEventListener('click', () => {
+  sfx.click();
+  pauseGame();
+});
+$('resumeBtn').addEventListener('click', () => {
+  sfx.click();
+  resumeGame();
+});
+$('restartBtn').addEventListener('click', () => {
+  sfx.click();
+  startLevel(S.levelIdx);
+});
+$('pauseSoundBtn').addEventListener('click', toggleSound);
+$('pauseMenuBtn').addEventListener('click', () => {
+  sfx.click();
+  goMenu();
+});
+
+// победа
+$('nextBtn').addEventListener('click', () => {
+  sfx.click();
+  const next = S.levelIdx + 1 < LEVELS.length ? S.levelIdx + 1 : 0;
+  startLevel(next);
+});
+$('replayBtn').addEventListener('click', () => {
+  sfx.click();
+  startLevel(S.levelIdx);
+});
+$('shareWinBtn').addEventListener('click', () => {
+  sfx.click();
+  doShare(`Я снёс ${LEVELS[S.levelIdx].name.toLowerCase()} в игре «В ЩЕПКИ! 3D» и набрал ${$('winScore').textContent} очков! Попробуй и ты:`);
+});
+$('winMenuBtn').addEventListener('click', () => {
+  sfx.click();
+  goMenu();
+});
+$('nameInput').addEventListener('input', (e) => {
+  save.name = e.target.value.trim().slice(0, 14);
+  persist();
+  const entry = save.scores.find((s) => s.id === save.lastEntryId);
+  if (entry) {
+    entry.name = save.name || 'Стрелок';
+    persist();
+    renderTop($('winTop'), entry.id, 5);
+  }
+});
+
+// провал и реклама
+$('adAmmoBtn').addEventListener('click', () => {
+  sfx.click();
+  watchAd();
+});
+$('adWatchBtn').addEventListener('click', () => {
+  sfx.click();
+  grantAdReward();
+});
+$('adCancelBtn').addEventListener('click', () => {
+  sfx.click();
+  showOverlay('fail');
+});
+$('failRetryBtn').addEventListener('click', () => {
+  sfx.click();
+  startLevel(S.levelIdx);
+});
+$('failMenuBtn').addEventListener('click', () => {
+  sfx.click();
+  goMenu();
+});
+
+// ввод прицеливания на canvas
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+canvas.addEventListener('pointerdown', (e) => {
+  if (S.screen !== 'playing') return;
+  e.preventDefault();
+  sfx.init();
+  sfx.resume();
+  S.aiming = true;
+  S.pointerId = e.pointerId;
+  try {
+    canvas.setPointerCapture(e.pointerId);
+  } catch (err) {}
+  if (aimFromPointer(e)) {
+    aimCannonAt(S.aimPoint);
+    updateTrajectory();
+  }
+  reticle.visible = true;
+  trajectory.visible = true;
+  if (S.hintT > 0) {
+    S.hintT = 1.2;
+  }
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (S.screen !== 'playing') return;
+  if (S.aiming && e.pointerId === S.pointerId) {
+    if (aimFromPointer(e)) {
+      aimCannonAt(S.aimPoint);
+      updateTrajectory();
+    }
+  } else if (e.pointerType === 'mouse') {
+    if (aimFromPointer(e)) {
+      aimCannonAt(S.aimPoint);
+      updateTrajectory();
+    }
+    reticle.visible = true;
+    trajectory.visible = true;
+  }
+});
+canvas.addEventListener('pointerup', (e) => {
+  if (S.screen !== 'playing' || !S.aiming || e.pointerId !== S.pointerId) return;
+  S.aiming = false;
+  if (aimFromPointer(e)) aimCannonAt(S.aimPoint);
+  shoot(S.aimPoint);
+  if (e.pointerType !== 'mouse') {
+    reticle.visible = false;
+    trajectory.visible = false;
+  }
+});
+canvas.addEventListener('pointercancel', () => {
+  S.aiming = false;
+  reticle.visible = false;
+  trajectory.visible = false;
+});
+canvas.addEventListener('pointerleave', () => {
+  if (S.aiming) return;
+  reticle.visible = false;
+  trajectory.visible = false;
+});
+
+// клавиатура: P / Esc — пауза
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' || e.key === 'p' || e.key === 'P' || e.key === 'з' || e.key === 'З') {
+    if (S.screen === 'playing') pauseGame();
+    else if (S.screen === 'pause') resumeGame();
+  }
+});
+
+// первый ввод — запускаем звук
+document.addEventListener('pointerdown', () => {
+  sfx.init();
+  sfx.resume();
+}, true);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && S.screen === 'playing') pauseGame();
+});
+
+// ---------- Камера и кадр ----------
+function resize() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(w, h, false);
+  camera.aspect = w / Math.max(1, h);
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 150));
+resize();
+
+function camBase() {
+  const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const z = Math.max(16.5, 4.15 / (tanHalf * Math.max(camera.aspect, 0.3)) + 2.2);
+  const y = 3.9 + (z - 16.5) * 0.16;
+  return { x: 0, y, z };
+}
+
+function updateCamera(dt) {
+  const base = camBase();
+  const idle = S.screen === 'menu' || S.screen === 'levels' || S.screen === 'howto' || S.screen === 'top';
+  const sway = idle ? Math.sin(S.time * 0.32) * 0.85 : 0;
+  // на широком экране в меню сдвигаем кадр вправо, чтобы башню не закрывала панель кнопок
+  const wide = idle && camera.aspect > 1.15;
+  const shiftX = wide ? -2.8 : 0;
+  const sh = S.shake;
+  const sx = (Math.random() - 0.5) * sh * 2.2;
+  const sy = (Math.random() - 0.5) * sh * 2.2;
+  camera.position.set(base.x + shiftX + sway + sx, base.y + sy, base.z);
+  camera.lookAt(shiftX * 0.82 + sway * 0.22, 3.3, 0);
+  S.shake = Math.max(0, sh - dt * (0.7 + sh * 6));
+}
+
+function updateCannonVisual(dt) {
+  S.recoil = Math.max(0, S.recoil - dt * 5.5);
+  if (barrelGroup) barrelGroup.position.z = -0.85 + S.recoil * 0.42;
+  if (muzzleFlash) {
+    flashT = Math.max(0, flashT - dt);
+    const k = flashT / 0.12;
+    muzzleFlash.material.opacity = k;
+    const sc = 2.0 + (1 - k) * 1.4;
+    muzzleFlash.scale.set(sc, sc, 1);
+  }
+}
+
+function updateReticle() {
+  if (!reticle.visible) return;
+  reticle.position.set(S.aimPoint.x, S.aimPoint.y, 2.1);
+  reticle.quaternion.copy(camera.quaternion);
+  const pulse = 1 + Math.sin(S.time * 7) * 0.05;
+  reticle.scale.setScalar(pulse);
+}
+
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+  last = now;
+  S.time += dt;
+
+  // физика идёт всегда, кроме паузы
+  if (world && S.screen !== 'pause') {
+    if (S.screen === 'playing') {
+      updatePlaying(dt);
+    }
+    world.step(1 / 60, dt, 3);
+    if (S.screen === 'playing') processPending();
+    if (S.screen !== 'playing') {
+      // в меню и на итогах только синхронизируем картинку с физикой
+      for (const bl of S.blocks) {
+        bl.mesh.position.copy(bl.body.position);
+        bl.mesh.quaternion.copy(bl.body.quaternion);
+      }
+      for (const t of S.targets) {
+        if (!t.alive) continue;
+        t.group.position.copy(t.body.position);
+        t.group.quaternion.copy(t.body.quaternion);
+      }
+      for (const p of S.projectiles) {
+        p.mesh.position.copy(p.body.position);
+        p.mesh.quaternion.copy(p.body.quaternion);
+      }
+    }
+  }
+
+  if (S.screen === 'playing' && S.hintT > 0) {
+    S.hintT -= dt;
+    if (S.hintT <= 0) $('hint').classList.remove('show');
+  }
+
+  updateCamera(dt);
+  updateCannonVisual(dt);
+  updateReticle();
+  particles.update(dt);
+  renderer.render(scene, camera);
+}
+
+// ---------- Старт ----------
+updatePauseSoundBtn();
+updateMenuBest();
+goMenu();
+requestAnimationFrame((t) => {
+  last = t;
+  frame(t);
+});
+
+// Отладочный доступ (для проверки и автотестов)
+window.__game = {
+  get() {
+    return {
+      screen: S.screen,
+      level: S.levelIdx + 1,
+      ammo: S.ammo,
+      destroyed: S.destroyed,
+      total: S.targetsTotal,
+      blocks: S.blocks.length,
+      bonds: S.bonds.length,
+      projectiles: S.projectiles.length,
+      winAt: S.winAt,
+      failAt: S.failAt,
+      time: +S.time.toFixed(2),
+      targets: S.targets.filter((t) => t.alive).map((t) => ({
+        x: +t.body.position.x.toFixed(2),
+        y: +t.body.position.y.toFixed(2),
+        z: +t.body.position.z.toFixed(2),
+        feet: +(t.startY - 0.29).toFixed(2),
+      })),
+      unlocked: save.unlocked,
+      scores: save.scores,
+    };
+  },
+  startLevel(n) {
+    startLevel(clamp(n - 1, 0, LEVELS.length - 1));
+  },
+  shootAt(x, y, z) {
+    S.cooldown = 0;
+    S.aimPoint.set(clamp(x, -5.2, 5.2), clamp(y, 0.12, 11.5), AIM_PLANE_Z);
+    aimCannonAt(S.aimPoint);
+    return shoot(S.aimPoint);
+  },
+  levels: LEVELS.map((l) => ({ id: l.id, name: l.name, ammo: l.ammo, targets: COUNTS[l.id - 1] })),
+};
