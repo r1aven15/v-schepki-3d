@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import { LEVELS } from './levels.js';
 import { Sfx } from './audio.js';
+import { buildPano } from './panos.js';
 
 const $ = (id) => document.getElementById(id);
 const DBG = location.search.includes('dbg');
@@ -46,6 +47,55 @@ const THEMES = {
   desert: { skyTop: '#1f6fd8', skyMid: '#63b4f4', skyBot: '#cfeeff', fog: '#cfe9fa', g1: '#e9c186', g2: '#cf9c5c', water: '#e6c691', mount: '#c9a47c', snowCap: true, ground: 'sand' },
   snow: { skyTop: '#1668d4', skyMid: '#5aabf0', skyBot: '#c4e8ff', fog: '#c9e6fa', g1: '#f6faff', g2: '#d2e3f2', water: '#4f9fd8', mount: '#7f9dc0', snowCap: true, ground: 'snow' },
   canyon: { skyTop: '#1c68cc', skyMid: '#7eb6ee', skyBot: '#ffe2bb', fog: '#f2ddc3', g1: '#e3b178', g2: '#c58850', water: '#d9a56c', mount: '#b06f43', snowCap: true, ground: 'sand' },
+};
+
+// Живые панорамы: у каждого уровня своя (ключ = id уровня).
+const PANOS = {
+  1: {
+    key: 'wind', name: 'Ветреная пустыня',
+    skyTop: '#1f6fd8', skyMid: '#63b4f4', skyBot: '#ffe7c2', fog: '#f3e2c6', fogNear: 42, fogFar: 125,
+    water: '#e9c78e', mount: '#c9a47c', cap: '#f7e9d2', capRatio: 0.3,
+    clouds: true, cloudCol: '#ffffff', cloudOp: 0.82, cloudDrift: 1.6,
+    sun: true, sunPos: [44, 46, -112], sunCol: 0xfff0c0, sunGlow: 30, sunCore: 8,
+    hemiSky: '#eaf4ff', hemiGround: '#b89a72', hemiI: 1.35, sunLight: '#fff1d6', sunI: 3.1,
+    rimCol: '#a8d4ff', rimI: 0.75, exposure: 1.18,
+  },
+  2: {
+    key: 'aurora', name: 'Северное сияние',
+    skyTop: '#040a22', skyMid: '#0b2046', skyBot: '#1b4a70', fog: '#153048', fogNear: 38, fogFar: 122,
+    water: '#123650', mount: '#274b6a', cap: '#dff0ff', capRatio: 0.42,
+    clouds: false,
+    sun: false,
+    hemiSky: '#9fc4ff', hemiGround: '#2a3550', hemiI: 1.2, sunLight: '#cfe2ff', sunI: 2.35,
+    rimCol: '#7fd0e8', rimI: 0.6, exposure: 1.26,
+  },
+  3: {
+    key: 'space', name: 'Орбита пустынной планеты',
+    skyTop: '#02030c', skyMid: '#080a24', skyBot: '#1b1240', fog: '#241a44', fogNear: 40, fogFar: 132,
+    water: '#2a2350', mount: '#5a4478', cap: '#b9a9e6', capRatio: 0.18,
+    clouds: false,
+    sun: false,
+    hemiSky: '#9aa0ff', hemiGround: '#4a3550', hemiI: 1.25, sunLight: '#dfe6ff', sunI: 2.6,
+    rimCol: '#9a7cff', rimI: 0.8, exposure: 1.3,
+  },
+  4: {
+    key: 'sunset', name: 'Закат в каньоне',
+    skyTop: '#1a1240', skyMid: '#7a2f58', skyBot: '#ff9a4a', fog: '#d97a52', fogNear: 40, fogFar: 120,
+    water: '#b5643f', mount: '#6e3340', cap: '#ffb070', capRatio: 0.25,
+    clouds: true, cloudCol: '#ffa07e', cloudOp: 0.62, cloudDrift: 1.1,
+    sun: true, sunPos: [10, 14, -152], sunCol: 0xffb45a, sunGlow: 64, sunCore: 16,
+    hemiSky: '#ffb27a', hemiGround: '#8a4a3a', hemiI: 1.25, sunLight: '#ffb066', sunI: 3.0,
+    rimCol: '#9a6cff', rimI: 0.7, exposure: 1.12,
+  },
+  5: {
+    key: 'moon', name: 'Ледяная лунная ночь',
+    skyTop: '#03061a', skyMid: '#0a1840', skyBot: '#204a7a', fog: '#1b3a5c', fogNear: 36, fogFar: 115,
+    water: '#163a5e', mount: '#35587e', cap: '#eaf6ff', capRatio: 0.45,
+    clouds: true, cloudCol: '#4a6a95', cloudOp: 0.42, cloudDrift: 1.4,
+    sun: false,
+    hemiSky: '#a8c8ff', hemiGround: '#2a3a55', hemiI: 1.2, sunLight: '#d8e8ff', sunI: 2.5,
+    rimCol: '#8fd8ff', rimI: 0.65, exposure: 1.26,
+  },
 };
 
 const sfx = new Sfx();
@@ -517,9 +567,14 @@ const particles = new Particles(scene);
 // ---------- Окружение по теме ----------
 let envTheme = null;
 let skyMesh = null;
-function buildEnv(themeKey) {
-  if (envTheme === themeKey) return;
-  envTheme = themeKey;
+const envAnim = [];
+let envT = 0;
+function buildEnv(themeKey, panoId) {
+  const pn = PANOS[panoId] || PANOS[1];
+  const envKey = themeKey + '#' + pn.key;
+  if (envTheme === envKey) return;
+  envTheme = envKey;
+  envAnim.length = 0;
   // очистить старое окружение
   while (envGroup.children.length) {
     const o = envGroup.children.pop();
@@ -532,14 +587,23 @@ function buildEnv(themeKey) {
     });
   }
   const th = THEMES[themeKey];
-  scene.fog = new THREE.Fog(th.fog, 42, 125);
+  // свет и туман под панораму
+  scene.fog = new THREE.Fog(pn.fog, pn.fogNear, pn.fogFar);
+  hemi.color.set(pn.hemiSky);
+  hemi.groundColor.set(pn.hemiGround);
+  hemi.intensity = pn.hemiI;
+  sun.color.set(pn.sunLight);
+  sun.intensity = pn.sunI;
+  rim.color.set(pn.rimCol);
+  rim.intensity = pn.rimI;
+  renderer.toneMappingExposure = pn.exposure;
   // небо: купол с градиентной текстурой
   const skyTex = makeTex(8, 256, (g, w, h) => {
     const grd = g.createLinearGradient(0, 0, 0, h);
-    grd.addColorStop(0, th.skyTop);
-    grd.addColorStop(0.42, th.skyMid);
-    grd.addColorStop(0.8, th.skyBot);
-    grd.addColorStop(1, th.skyBot);
+    grd.addColorStop(0, pn.skyTop);
+    grd.addColorStop(0.42, pn.skyMid);
+    grd.addColorStop(0.8, pn.skyBot);
+    grd.addColorStop(1, pn.skyBot);
     g.fillStyle = grd;
     g.fillRect(0, 0, w, h);
   });
@@ -550,7 +614,7 @@ function buildEnv(themeKey) {
   envGroup.add(skyMesh);
 
   // дальняя гладь (вода или песок)
-  const far = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), new THREE.MeshLambertMaterial({ color: th.water }));
+  const far = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), new THREE.MeshLambertMaterial({ color: pn.water }));
   far.rotation.x = -Math.PI / 2;
   far.position.y = -0.45;
   envGroup.add(far);
@@ -573,9 +637,9 @@ function buildEnv(themeKey) {
   }
   // горы
   const rand = rng(themeKey === 'snow' ? 111 : themeKey === 'canyon' ? 113 : 115);
-  const mountMat = new THREE.MeshLambertMaterial({ color: th.mount, flatShading: true });
-  const capMat = new THREE.MeshLambertMaterial({ color: th.snowCap ? '#f7fbff' : '#e9d3b4', flatShading: true });
-  const capH = 0.3;
+  const mountMat = new THREE.MeshLambertMaterial({ color: pn.mount, flatShading: true });
+  const capMat = new THREE.MeshLambertMaterial({ color: pn.cap, flatShading: true });
+  const capH = pn.capRatio;
   for (let i = 0; i < 11; i++) {
     const x = -72 + i * 14.4 + (rand() - 0.5) * 9;
     const z = -62 - rand() * 38;
@@ -591,30 +655,45 @@ function buildEnv(themeKey) {
     cap.rotation.y = m.rotation.y;
     envGroup.add(cap);
   }
-  // облака: два слоя, ближние крупнее
-  const cloudMat = new THREE.SpriteMaterial({ map: blobTex, transparent: true, opacity: 0.82, depthWrite: false, fog: false });
-  const cloudFarMat = new THREE.SpriteMaterial({ map: blobTex, transparent: true, opacity: 0.5, depthWrite: false, fog: false });
-  const rand2 = rng(131);
-  for (let i = 0; i < 9; i++) {
-    const cl = new THREE.Sprite(i < 6 ? cloudMat : cloudFarMat);
-    const far = i >= 6;
-    cl.position.set(-78 + rand2() * 156, 26 + rand2() * 16 + (far ? 6 : 0), far ? -128 - rand2() * 30 : -82 - rand2() * 40);
-    const sc = (far ? 6 : 8) + rand2() * 7;
-    cl.scale.set(sc * 2.1, sc * 0.6, 1);
-    envGroup.add(cl);
+  // облака: два слоя, ближние крупнее; медленно плывут по небу
+  if (pn.clouds) {
+    const cloudMat = new THREE.SpriteMaterial({ map: blobTex, color: pn.cloudCol, transparent: true, opacity: pn.cloudOp, depthWrite: false, fog: false });
+    const cloudFarMat = new THREE.SpriteMaterial({ map: blobTex, color: pn.cloudCol, transparent: true, opacity: pn.cloudOp * 0.6, depthWrite: false, fog: false });
+    const rand2 = rng(131);
+    const drift = pn.cloudDrift || 1.4;
+    const cloudsMove = [];
+    for (let i = 0; i < 9; i++) {
+      const cl = new THREE.Sprite(i < 6 ? cloudMat : cloudFarMat);
+      const farC = i >= 6;
+      const x0 = -78 + rand2() * 156;
+      cl.position.set(x0, 26 + rand2() * 16 + (farC ? 6 : 0), farC ? -128 - rand2() * 30 : -82 - rand2() * 40);
+      const sc = (farC ? 6 : 8) + rand2() * 7;
+      cl.scale.set(sc * 2.1, sc * 0.6, 1);
+      envGroup.add(cl);
+      cloudsMove.push({ cl, x0, y0: cl.position.y, sp: drift * (farC ? 0.55 : 1) * (0.8 + rand2() * 0.5), ph: rand2() * 6.28 });
+    }
+    envAnim.push((t) => {
+      for (const q of cloudsMove) {
+        q.cl.position.x = ((q.x0 + 78 + t * q.sp) % 156) - 78;
+        q.cl.position.y = q.y0 + Math.sin(t * 0.25 + q.ph) * 0.7;
+      }
+    });
   }
   // солнце: мягкое свечение + яркое ядро
-  const sunCol = themeKey === 'canyon' ? 0xffd9a0 : themeKey === 'snow' ? 0xe6f4ff : 0xfff0c0;
-  const glowMat = new THREE.SpriteMaterial({ map: blobTex, color: sunCol, transparent: true, opacity: 0.34, depthWrite: false, fog: false, blending: THREE.AdditiveBlending });
-  const sunGlow = new THREE.Sprite(glowMat);
-  sunGlow.position.set(44, 46, -112);
-  sunGlow.scale.set(30, 30, 1);
-  envGroup.add(sunGlow);
-  const coreMat = new THREE.SpriteMaterial({ map: blobTex, color: 0xffffff, transparent: true, opacity: 0.85, depthWrite: false, fog: false, blending: THREE.AdditiveBlending });
-  const sunCore = new THREE.Sprite(coreMat);
-  sunCore.position.set(44, 46, -111);
-  sunCore.scale.set(8, 8, 1);
-  envGroup.add(sunCore);
+  if (pn.sun) {
+    const [sx, sy, sz] = pn.sunPos;
+    const glowMat = new THREE.SpriteMaterial({ map: blobTex, color: pn.sunCol, transparent: true, opacity: pn.sunGlow > 40 ? 0.5 : 0.34, depthWrite: false, fog: false, blending: THREE.AdditiveBlending });
+    const sunGlow = new THREE.Sprite(glowMat);
+    sunGlow.position.set(sx, sy, sz);
+    sunGlow.scale.set(pn.sunGlow, pn.sunGlow, 1);
+    envGroup.add(sunGlow);
+    const coreMat = new THREE.SpriteMaterial({ map: blobTex, color: 0xfff6e0, transparent: true, opacity: 0.9, depthWrite: false, fog: false, blending: THREE.AdditiveBlending });
+    const sunCore = new THREE.Sprite(coreMat);
+    sunCore.position.set(sx, sy, sz + 1);
+    sunCore.scale.set(pn.sunCore, pn.sunCore, 1);
+    envGroup.add(sunCore);
+    envAnim.push((t) => { glowMat.opacity = (pn.sunGlow > 40 ? 0.5 : 0.34) * (0.9 + 0.1 * Math.sin(t * 0.8)); });
+  }
 
   // декор по краям площадки (центр не трогаем — там постройки)
   const dr = rng(themeKey === 'snow' ? 151 : themeKey === 'canyon' ? 153 : 155);
@@ -730,14 +809,17 @@ function buildEnv(themeKey) {
     }
   }
 
+  // живая панорама: звёзды, планета, сияние, ветер, снег и прочее
+  buildPano(pn.key, { THREE, group: envGroup, anims: envAnim, blobTex, makeTex, rng });
+
   // карта отражений из градиента неба (блики на льду, металле, камне)
-  makeEnvMap(th);
+  makeEnvMap(pn, th);
 }
 
 // ---------- Карта окружения (PMREM) ----------
 let pmremGen = null;
 let envRT = null;
-function makeEnvMap(th) {
+function makeEnvMap(pn, th) {
   try {
     if (!pmremGen) pmremGen = new THREE.PMREMGenerator(renderer);
     const cv = document.createElement('canvas');
@@ -745,9 +827,9 @@ function makeEnvMap(th) {
     cv.height = 128;
     const g = cv.getContext('2d');
     const grd = g.createLinearGradient(0, 0, 0, 128);
-    grd.addColorStop(0, th.skyTop);
-    grd.addColorStop(0.42, th.skyMid);
-    grd.addColorStop(0.5, th.skyBot);
+    grd.addColorStop(0, pn.skyTop);
+    grd.addColorStop(0.42, pn.skyMid);
+    grd.addColorStop(0.5, pn.skyBot);
     grd.addColorStop(0.62, th.g1);
     grd.addColorStop(1, th.g2);
     g.fillStyle = grd;
@@ -1063,7 +1145,7 @@ function loadLevel(idx, mode) {
   clearLevel();
   S.levelIdx = clamp(idx, 0, LEVELS.length - 1);
   const lvl = LEVELS[S.levelIdx];
-  buildEnv(lvl.theme);
+  buildEnv(lvl.theme, lvl.id);
   createWorld();
   const built = lvl.build();
 
@@ -2179,6 +2261,8 @@ function frame(now) {
     if (S.hintT <= 0) $('hint').classList.remove('show');
   }
 
+  envT += dt;
+  for (const f of envAnim) f(envT, dt);
   updateCamera(dt);
   updateCannonVisual(dt);
   updateReticle();
@@ -2201,6 +2285,7 @@ window.__game = {
     return {
       screen: S.screen,
       level: S.levelIdx + 1,
+      pano: (PANOS[S.levelIdx + 1] || PANOS[1]).key,
       ammo: S.ammo,
       destroyed: S.destroyed,
       total: S.targetsTotal,
