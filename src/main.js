@@ -7,6 +7,7 @@ import { Sfx } from './audio.js';
 
 const $ = (id) => document.getElementById(id);
 const DBG = location.search.includes('dbg');
+const LOWFX = location.search.includes('lowfx'); // облегчённый режим для автотестов
 const dbg = (...a) => { if (DBG) console.log('[dbg]', ...a); };
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
@@ -26,11 +27,15 @@ const PUNCH_K = 9;
 const PUNCH_UP = 0.6;
 const BLAST_RADIUS = 1.4;
 const BLAST_K = 0.5;
-const TARGET_IMPACT = 2.5; // скорость удара, от которой человечек «выбывает»
-const TARGET_SPEED = 6.2;
+const TARGET_IMPACT = 4.5; // жёсткий удар блока/человечка — выбивает сразу
+const TARGET_LAND = 2.5; // упавший человечек выбывает, приземлившись на такой скорости
+const TARGET_FALL = 0.35; // просел на столько — значит падает
+const TARGET_SPEED = 3.0; // или уже летит с такой скоростью
+const TARGET_SETTLE = 0.9; // приземлился и затих — выбывает
+const TARGET_DROP = 4.0; // улетел ниже старта на столько — точно выбыл
+const TARGET_FLY_TIME = 0.9; // сколько секунд выбитый человечек летит, прежде чем исчезнуть
 const BALL_MASS = 4;
 const SHOT_COOLDOWN = 0.35;
-const TARGET_DROP = 0.95;
 const SAVE_KEY = 'v-schepki-save-v1';
 const TRAJ_N = 14;
 
@@ -76,7 +81,7 @@ try {
   throw e;
 }
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.shadowMap.enabled = true;
+renderer.shadowMap.enabled = !LOWFX;
 renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -967,29 +972,39 @@ function makeTarget(x, feetY, z, idx) {
     material: physBlock,
     shape: new CANNON.Cylinder(0.16, 0.16, 0.56, 8),
     position: new CANNON.Vec3(x, feetY + 0.29, z),
-    linearDamping: 0.12,
-    angularDamping: 0.9,
+    linearDamping: 0.05,
+    angularDamping: 0.32,
     allowSleep: true,
-    sleepSpeedLimit: 0.22,
+    sleepSpeedLimit: 0.25,
     sleepTimeLimit: 0.4,
   });
   b.kind = 'target';
   world.addBody(b);
 
-  const t = { body: b, group, alive: true, startY: feetY + 0.29, idx };
+  const t = { body: b, group, alive: true, startY: feetY + 0.29, idx, falling: false, fallAt: 0, dying: false, flyT: 0, gone: false };
   b.addEventListener('collide', (e) => {
     if (!t.alive || t.dying || inPrestep) return;
     const other = e.body;
+    // прямое попадание шара — выбивает с разлётом
     if (other.kind === 'ball') {
       t.dying = true;
-      pendingKills.push(t);
+      const pv = (other.pl && other.pl.prevVel) || null;
+      pendingKills.push({ t, mode: 'fly', dir: pv, speed: 9.5 });
+      return;
+    }
+    const v = Math.abs(e.contact.getImpactVelocityAlongNormal());
+    if (other.kind === 'ground') {
+      // упавший человечек приземлился — выбывает
+      if (t.falling && v > TARGET_LAND) {
+        t.dying = true;
+        pendingKills.push({ t, mode: 'poof' });
+      }
       return;
     }
     if (other.kind === 'block' || other.kind === 'target') {
-      const v = Math.abs(e.contact.getImpactVelocityAlongNormal());
       if (v > TARGET_IMPACT) {
         t.dying = true;
-        pendingKills.push(t);
+        pendingKills.push({ t, mode: 'fly', dir: null, speed: 4.5 });
       }
     }
   });
@@ -1025,7 +1040,7 @@ function addBlock(b) {
 function clearLevel() {
   for (const b of S.bonds) if (world) world.removeConstraint(b.c);
   for (const bl of S.blocks) if (world) world.removeBody(bl.body);
-  for (const t of S.targets) if (world) world.removeBody(t.body);
+  for (const t of S.targets) if (world && !t.gone) world.removeBody(t.body);
   for (const p of S.projectiles) {
     if (world) world.removeBody(p.body);
     if (p.mesh.parent) p.mesh.parent.remove(p.mesh);
@@ -1289,8 +1304,8 @@ function onBallCollide(e) {
 // Всё, что меняет состав мира (удаление тел и связей), делаем ПОСЛЕ шага физики.
 function processPending() {
   while (pendingKills.length) {
-    const t = pendingKills.shift();
-    killTarget(t);
+    const k = pendingKills.shift();
+    killTarget(k.t, k.mode, k.dir, k.speed);
   }
   while (pendingBlasts.length) {
     const b = pendingBlasts.shift();
@@ -1384,18 +1399,44 @@ function blast(point, big, matKey, dir) {
   }
 }
 
-function killTarget(t) {
+// человечек выбывает из игры; «пуф» и исчезновение — в finishTarget
+function killTarget(t, mode = 'poof', dir = null, speed = 4) {
   if (!t.alive) return;
   t.alive = false;
   t.dying = false;
   S.destroyed++;
-  const p = t.body.position;
-  if (world) world.removeBody(t.body);
-  t.group.visible = false;
-  particles.burst(p.x, p.y + 0.15, p.z, 16, [0xe8412c, 0xff6b4a, 0x2b2523, 0xffd23f, 0xffffff], 5, 1.0, { up: true, size: 0.15 });
   sfx.pop();
   S.shake = Math.max(S.shake, 0.07);
   updateHud();
+  const p = t.body.position;
+  if (mode === 'fly' && world && !t.gone) {
+    // выбитый человечек летит и кувыркается, потом исчезает
+    t.flyT = 0;
+    const b = t.body;
+    b.wakeUp();
+    let dx = dir ? dir.x : (p.x >= 0 ? 0.35 : -0.35);
+    let dy = dir ? dir.y : 0.5;
+    let dz = dir ? dir.z : -0.7;
+    if (!dir) dz = -0.5;
+    const dl = Math.hypot(dx, dy, dz) || 1;
+    dx /= dl;
+    dy /= dl;
+    dz /= dl;
+    const k = b.mass * speed;
+    b.applyImpulse(new CANNON.Vec3(dx * k, (Math.max(0.2, dy) + 0.5) * k, dz * k), new CANNON.Vec3(0, 0, 0));
+    b.angularVelocity.set((Math.random() - 0.5) * 18, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 18);
+    particles.burst(p.x, p.y + 0.1, p.z, 6, [0xe8412c, 0xff6b4a, 0x2b2523], 3, 0.45, { size: 0.1 });
+    return;
+  }
+  finishTarget(t, p.x, p.y + 0.15, p.z, 16);
+}
+
+function finishTarget(t, x, y, z, n = 14) {
+  if (t.gone) return;
+  t.gone = true;
+  particles.burst(x, y, z, n, [0xe8412c, 0xff6b4a, 0x2b2523, 0xffd23f, 0xffffff], 5, 1.0, { up: true, size: 0.15 });
+  if (world) world.removeBody(t.body);
+  t.group.visible = false;
 }
 
 function removeBlock(i) {
@@ -1461,7 +1502,7 @@ function updatePlaying(dt) {
     p.mesh.quaternion.copy(p.body.quaternion);
   }
   for (const t of S.targets) {
-    if (!t.alive) continue;
+    if (t.gone) continue;
     t.group.position.copy(t.body.position);
     t.group.quaternion.copy(t.body.quaternion);
   }
@@ -1472,12 +1513,35 @@ function updatePlaying(dt) {
     if (p.y < -14 || Math.abs(p.x) > 32 || p.z > 45 || p.z < -45) removeBlock(i);
   }
 
-  // человечки: падение с высоты или слишком быстрый полёт
+  // человечки: сначала падают и кувыркаются, выбывают при приземлении или жёстком ударе
   for (const t of S.targets) {
-    if (!t.alive) continue;
+    if (t.gone) continue;
     const b = t.body;
     const speed = b.velocity.length();
-    if (b.position.y < t.startY - TARGET_DROP || b.position.y < -2 || speed > TARGET_SPEED) killTarget(t);
+    if (!t.alive) {
+      // выбитый человечек: летит, кувыркается, потом исчезает
+      t.flyT += dt;
+      if (t.flyT > 0.2 && (speed < 0.8 || t.flyT > TARGET_FLY_TIME || b.position.y < -2)) {
+        finishTarget(t, b.position.x, b.position.y + 0.15, b.position.z, 14);
+      }
+      continue;
+    }
+    if (b.position.y < -2) {
+      killTarget(t, 'poof');
+      continue;
+    }
+    const drop = t.startY - b.position.y;
+    if (!t.falling && (drop > TARGET_FALL || speed > TARGET_SPEED)) {
+      t.falling = true;
+      t.fallAt = S.time;
+    }
+    if (t.falling) {
+      if (drop > TARGET_DROP) {
+        killTarget(t, 'poof');
+        continue;
+      }
+      if (speed < TARGET_SETTLE && S.time - t.fallAt > 0.3) killTarget(t, 'poof');
+    }
   }
 
   // снаряды: убираем, когда отработали
@@ -2023,7 +2087,7 @@ document.addEventListener('visibilitychange', () => {
 function resize() {
   const w = window.innerWidth;
   const h = window.innerHeight;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(LOWFX ? 1 : Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(w, h, false);
   camera.aspect = w / Math.max(1, h);
   camera.updateProjectionMatrix();
@@ -2147,10 +2211,20 @@ window.__game = {
       failAt: S.failAt,
       time: +S.time.toFixed(2),
       targets: S.targets.filter((t) => t.alive).map((t) => ({
+        idx: t.idx,
         x: +t.body.position.x.toFixed(2),
         y: +t.body.position.y.toFixed(2),
         z: +t.body.position.z.toFixed(2),
         feet: +(t.startY - 0.29).toFixed(2),
+        speed: +t.body.velocity.length().toFixed(2),
+        falling: !!t.falling,
+      })),
+      flying: S.targets.filter((t) => !t.alive && !t.gone).map((t) => ({
+        idx: t.idx,
+        x: +t.body.position.x.toFixed(2),
+        y: +t.body.position.y.toFixed(2),
+        z: +t.body.position.z.toFixed(2),
+        speed: +t.body.velocity.length().toFixed(2),
       })),
       unlocked: save.unlocked,
       scores: save.scores,
