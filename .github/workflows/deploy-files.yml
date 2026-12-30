@@ -1,0 +1,27 @@
+name: deploy-files
+on: push
+permissions:
+  contents: write
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add files
+        run: |
+          set -e
+          mkdir -p src
+          curl -fsSL "https://envs.sh/rF7fRSAd.html" -o index.html
+          curl -fsSL "https://envs.sh/ISMqTnLl.css" -o style.css
+          curl -fsSL "https://envs.sh/nBday7ZF.svg" -o icon.svg
+          curl -fsSL "https://envs.sh/B8N9W4P5.md" -o README.md
+          curl -fsSL "https://envs.sh/kYJim7D5.js" -o src/audio.js
+          curl -fsSL "https://envs.sh/pkWRdWYA.js" -o src/levels.js
+          curl -fsSL "https://envs.sh/dd4CGC5n.js" -o src/main.js
+          curl -fsSL "https://envs.sh/oXaQnhzx.js" -o game.js
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git rm -q .github/workflows/deploy-files.yml
+          git commit -m "Add game source and build (v1)"
+          git push
