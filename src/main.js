@@ -16,10 +16,19 @@ const SHOT_SPEED = 28;
 const AIM_PLANE_Z = 0.5;
 const BOND_GAP = 0.07;
 const BOND_OVERLAP = 0.42;
-const BREAK_SPEED = 4.2;
-const BREAK_STRETCH = 0.24;
-const IMPACT_BOND_RADIUS = 1.75;
-const BLAST_RADIUS = 3.1;
+const BREAK_SPEED = 4.5; // связь рвётся, если блоки резко разошлись, м/с
+const BREAK_STRETCH = 0.2; // ...или растянулись, м
+const BREAK_ANG = 12; // ...или резко довернулись, рад/с
+const IMPACT_BOND_RADIUS = 0.95; // попадание рвёт связи в этом радиусе
+const ICE_BOND_RADIUS = 1.2;
+const PUNCH_RADIUS = 1.15; // блоки, которые выбивает удар
+const PUNCH_K = 9;
+const PUNCH_UP = 0.6;
+const BLAST_RADIUS = 1.4;
+const BLAST_K = 0.5;
+const TARGET_IMPACT = 2.5; // скорость удара, от которой человечек «выбывает»
+const TARGET_SPEED = 6.2;
+const BALL_MASS = 4;
 const SHOT_COOLDOWN = 0.35;
 const TARGET_DROP = 0.95;
 const SAVE_KEY = 'v-schepki-save-v1';
@@ -70,26 +79,33 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.18;
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(52, 1, 0.1, 400);
 
-const hemi = new THREE.HemisphereLight(0xd9efff, 0x9a8a72, 1.05);
+const hemi = new THREE.HemisphereLight(0xd9efff, 0xa8957c, 1.35);
 scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xfff4e0, 2.1);
+const sun = new THREE.DirectionalLight(0xfff1d6, 3.1);
 sun.position.set(11, 24, 15);
 sun.castShadow = true;
-sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.left = -13;
 sun.shadow.camera.right = 13;
 sun.shadow.camera.top = 16;
 sun.shadow.camera.bottom = -9;
 sun.shadow.camera.near = 2;
 sun.shadow.camera.far = 70;
-sun.shadow.bias = -0.0008;
-sun.shadow.normalBias = 0.035;
+sun.shadow.bias = -0.0006;
+sun.shadow.normalBias = 0.03;
+sun.shadow.radius = 2.5;
 scene.add(sun);
 scene.add(sun.target);
+// мягкая подсветка сзади, чтобы тени не были чёрными
+const rim = new THREE.DirectionalLight(0xa8d4ff, 0.75);
+rim.position.set(-13, 10, -12);
+scene.add(rim);
 
 const envGroup = new THREE.Group();
 const structGroup = new THREE.Group();
@@ -127,95 +143,213 @@ function speckle(g, w, h, seed, n, colors, maxS = 3) {
   g.globalAlpha = 1;
 }
 
-const woodTex = makeTex(256, 256, (g, w, h) => {
+const woodTex = makeTex(512, 512, (g, w, h) => {
   const grd = g.createLinearGradient(0, 0, 0, h);
-  grd.addColorStop(0, '#e2ab6b');
-  grd.addColorStop(1, '#c78c4c');
+  grd.addColorStop(0, '#e8b274');
+  grd.addColorStop(1, '#c98d4b');
   g.fillStyle = grd;
   g.fillRect(0, 0, w, h);
-  for (let i = 0; i < 5; i++) {
-    const x = i * 51.2;
-    g.fillStyle = 'rgba(92,52,16,.34)';
-    g.fillRect(x, 0, 3, h);
-    g.fillStyle = 'rgba(255,236,205,.24)';
-    g.fillRect(x + 3, 0, 2, h);
-  }
   const rand = rng(11);
-  for (let i = 0; i < 80; i++) {
-    const x = rand() * w;
-    const y = rand() * h;
-    const len = 16 + rand() * 54;
-    g.strokeStyle = `rgba(112,66,24,${0.08 + rand() * 0.16})`;
-    g.lineWidth = 1 + rand() * 1.4;
-    g.beginPath();
-    g.moveTo(x, y);
-    g.lineTo(x + (rand() - 0.5) * 5, y + len);
-    g.stroke();
+  // доски с разным оттенком
+  const planks = 5;
+  for (let i = 0; i < planks; i++) {
+    const x0 = (i * w) / planks;
+    const pw = w / planks;
+    g.fillStyle = `rgba(${rand() > 0.5 ? 255 : 90},${rand() > 0.5 ? 225 : 55},${rand() > 0.5 ? 180 : 20},${0.05 + rand() * 0.09})`;
+    g.fillRect(x0, 0, pw, h);
+    // шов между досками
+    g.fillStyle = 'rgba(74,40,12,.5)';
+    g.fillRect(x0, 0, 3, h);
+    g.fillStyle = 'rgba(255,238,210,.3)';
+    g.fillRect(x0 + 3, 0, 2, h);
+    // волокна
+    for (let k = 0; k < 26; k++) {
+      const gx = x0 + 6 + rand() * (pw - 12);
+      const gy = rand() * h;
+      const len = 30 + rand() * 120;
+      g.strokeStyle = `rgba(${105 + rand() * 25},${62 + rand() * 20},${22 + rand() * 12},${0.08 + rand() * 0.2})`;
+      g.lineWidth = 0.8 + rand() * 1.8;
+      g.beginPath();
+      g.moveTo(gx, gy);
+      g.bezierCurveTo(gx + (rand() - 0.5) * 8, gy + len * 0.33, gx + (rand() - 0.5) * 8, gy + len * 0.66, gx + (rand() - 0.5) * 6, gy + len);
+      g.stroke();
+    }
+    // сучки
+    for (let k = 0; k < 2; k++) {
+      if (rand() < 0.45) continue;
+      const kx = x0 + pw * (0.3 + rand() * 0.4);
+      const ky = rand() * h;
+      for (let r = 5; r > 0; r--) {
+        g.strokeStyle = `rgba(88,48,16,${0.16 + (5 - r) * 0.08})`;
+        g.lineWidth = 1.4;
+        g.beginPath();
+        g.ellipse(kx, ky, r * 2.2, r * 3.4, 0.2, 0, Math.PI * 2);
+        g.stroke();
+      }
+    }
+    // гвоздики
+    for (const ny of [22, h - 22]) {
+      g.fillStyle = 'rgba(60,55,50,.55)';
+      g.beginPath();
+      g.arc(x0 + pw * 0.5, ny, 3, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = 'rgba(255,255,255,.35)';
+      g.beginPath();
+      g.arc(x0 + pw * 0.5 - 1, ny - 1, 1.1, 0, Math.PI * 2);
+      g.fill();
+    }
   }
+  speckle(g, w, h, 13, 160, ['#f3c68d', '#a86c34', '#7b4a1e'], 2.5);
 });
 
-const iceTex = makeTex(256, 256, (g, w, h) => {
+const iceTex = makeTex(512, 512, (g, w, h) => {
   const grd = g.createLinearGradient(0, 0, w, h);
-  grd.addColorStop(0, '#e4f6ff');
-  grd.addColorStop(0.5, '#b2dcf7');
-  grd.addColorStop(1, '#8fc7ee');
+  grd.addColorStop(0, '#eaf8ff');
+  grd.addColorStop(0.45, '#b9e0f8');
+  grd.addColorStop(1, '#8cc6ef');
   g.fillStyle = grd;
   g.fillRect(0, 0, w, h);
   const rand = rng(23);
-  for (let i = 0; i < 22; i++) {
-    g.strokeStyle = `rgba(255,255,255,${0.25 + rand() * 0.5})`;
-    g.lineWidth = 1 + rand() * 2.5;
+  // грани-многоугольники
+  for (let i = 0; i < 26; i++) {
+    const cx = rand() * w;
+    const cy = rand() * h;
+    const r = 24 + rand() * 70;
     g.beginPath();
-    const x = rand() * w;
-    const y = rand() * h;
-    g.moveTo(x, y);
-    g.lineTo(x + 30 + rand() * 60, y + 30 + rand() * 70);
-    g.stroke();
-  }
-  for (let i = 0; i < 12; i++) {
-    g.fillStyle = `rgba(120,180,225,${0.12 + rand() * 0.18})`;
-    g.beginPath();
-    g.ellipse(rand() * w, rand() * h, 12 + rand() * 30, 6 + rand() * 16, rand() * 3, 0, Math.PI * 2);
+    const n = 3 + Math.floor(rand() * 3);
+    for (let k = 0; k < n; k++) {
+      const a = (k / n) * Math.PI * 2 + rand() * 0.9;
+      const px = cx + Math.cos(a) * r * (0.6 + rand() * 0.6);
+      const py = cy + Math.sin(a) * r * (0.6 + rand() * 0.6);
+      if (k === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    }
+    g.closePath();
+    g.fillStyle = rand() > 0.5 ? `rgba(255,255,255,${0.06 + rand() * 0.16})` : `rgba(105,170,220,${0.06 + rand() * 0.14})`;
     g.fill();
   }
-  speckle(g, w, h, 31, 60, ['#ffffff', '#d8eeff'], 2.5);
+  // трещинки
+  for (let i = 0; i < 16; i++) {
+    let x = rand() * w;
+    let y = rand() * h;
+    g.strokeStyle = `rgba(255,255,255,${0.35 + rand() * 0.45})`;
+    g.lineWidth = 1 + rand() * 1.6;
+    g.beginPath();
+    g.moveTo(x, y);
+    for (let k = 0; k < 4; k++) {
+      x += (rand() - 0.3) * 46;
+      y += (rand() - 0.3) * 54;
+      g.lineTo(x, y);
+    }
+    g.stroke();
+  }
+  // искорки
+  for (let i = 0; i < 90; i++) {
+    const x = rand() * w;
+    const y = rand() * h;
+    const r = 1 + rand() * 2.6;
+    const gr = g.createRadialGradient(x, y, 0, x, y, r * 3);
+    gr.addColorStop(0, 'rgba(255,255,255,.95)');
+    gr.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = gr;
+    g.fillRect(x - r * 3, y - r * 3, r * 6, r * 6);
+  }
+  speckle(g, w, h, 31, 120, ['#ffffff', '#d8eeff', '#a9d6f2'], 2.5);
 });
 
-const sandTex = makeTex(256, 256, (g, w, h) => {
+const sandTex = makeTex(512, 512, (g, w, h) => {
   const grd = g.createLinearGradient(0, 0, 0, h);
-  grd.addColorStop(0, '#edc988');
-  grd.addColorStop(1, '#d8ab69');
+  grd.addColorStop(0, '#f0cd8d');
+  grd.addColorStop(1, '#d8aa66');
   g.fillStyle = grd;
   g.fillRect(0, 0, w, h);
   const rand = rng(41);
-  for (let i = 0; i < 8; i++) {
-    g.fillStyle = `rgba(170,120,60,${0.08 + rand() * 0.1})`;
-    g.fillRect(0, rand() * h, w, 2 + rand() * 6);
+  // ветровые волны
+  for (let i = 0; i < 12; i++) {
+    const y0 = (i / 12) * h + rand() * 12;
+    g.strokeStyle = `rgba(160,112,56,${0.07 + rand() * 0.09})`;
+    g.lineWidth = 2 + rand() * 4;
+    g.beginPath();
+    for (let x = 0; x <= w; x += 16) {
+      const y = y0 + Math.sin(x * 0.03 + i) * 7;
+      if (x === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    }
+    g.stroke();
+    g.strokeStyle = `rgba(255,236,196,${0.16 + rand() * 0.12})`;
+    g.lineWidth = 1.2;
+    g.beginPath();
+    for (let x = 0; x <= w; x += 16) {
+      const y = y0 + 4 + Math.sin(x * 0.03 + i) * 7;
+      if (x === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    }
+    g.stroke();
   }
-  speckle(g, w, h, 43, 350, ['#b98a4e', '#f5dba8', '#a97b43'], 2.5);
+  // камешки
+  for (let i = 0; i < 60; i++) {
+    const x = rand() * w;
+    const y = rand() * h;
+    const r = 1 + rand() * 3;
+    g.fillStyle = `rgba(${150 + rand() * 40},${115 + rand() * 30},${70 + rand() * 25},${0.3 + rand() * 0.35})`;
+    g.beginPath();
+    g.ellipse(x, y, r * 1.4, r, rand() * 3, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = 'rgba(255,246,220,.4)';
+    g.beginPath();
+    g.ellipse(x - r * 0.3, y - r * 0.3, r * 0.5, r * 0.35, 0, 0, Math.PI * 2);
+    g.fill();
+  }
+  speckle(g, w, h, 43, 520, ['#b98a4e', '#f5dba8', '#a97b43', '#fff0cc'], 2.2);
 });
 
-const stoneTex = makeTex(256, 256, (g, w, h) => {
-  g.fillStyle = '#b5aea1';
+const stoneTex = makeTex(512, 512, (g, w, h) => {
+  g.fillStyle = '#9d968a';
   g.fillRect(0, 0, w, h);
   const rand = rng(53);
-  for (let r = 0; r < 4; r++) {
-    const y = r * 64;
-    g.fillStyle = 'rgba(80,74,64,.35)';
-    g.fillRect(0, y, w, 3);
-    g.fillStyle = 'rgba(255,255,255,.18)';
-    g.fillRect(0, y + 3, w, 2);
-    const off = (r % 2) * 64;
-    for (let c = 0; c < 4; c++) {
-      g.fillStyle = 'rgba(80,74,64,.3)';
-      g.fillRect((off + c * 64) % w, y, 3, 64);
+  const rows = 5;
+  const rh = h / rows;
+  for (let r = 0; r < rows; r++) {
+    const y = r * rh;
+    const off = (r % 2) * 70;
+    const cols = 4;
+    const cw = w / cols;
+    for (let c = -1; c <= cols; c++) {
+      const x = off + c * cw;
+      const shade = 150 + Math.floor(rand() * 40);
+      const warm = Math.floor(rand() * 14);
+      g.fillStyle = `rgb(${shade + warm},${shade - 2 + warm * 0.5},${shade - 14})`;
+      g.fillRect(x + 3, y + 3, cw - 6, rh - 6);
+      // блик сверху и тень снизу
+      g.fillStyle = 'rgba(255,255,255,.16)';
+      g.fillRect(x + 3, y + 3, cw - 6, 4);
+      g.fillStyle = 'rgba(0,0,0,.16)';
+      g.fillRect(x + 3, y + rh - 9, cw - 6, 6);
+      // крапинки на камне
+      for (let k = 0; k < 14; k++) {
+        g.fillStyle = `rgba(${rand() > 0.5 ? 255 : 40},${rand() > 0.5 ? 250 : 40},${rand() > 0.5 ? 240 : 35},${0.04 + rand() * 0.08})`;
+        g.fillRect(x + 6 + rand() * (cw - 16), y + 8 + rand() * (rh - 16), 2 + rand() * 8, 2 + rand() * 5);
+      }
     }
+    // шов между рядами
+    g.fillStyle = 'rgba(52,47,40,.55)';
+    g.fillRect(0, y, w, 3);
+    g.fillStyle = 'rgba(255,255,255,.14)';
+    g.fillRect(0, y + 3, w, 2);
   }
-  for (let i = 0; i < 18; i++) {
-    g.fillStyle = `rgba(${90 + rand() * 40},${85 + rand() * 35},${75 + rand() * 30},${0.12 + rand() * 0.14})`;
-    g.fillRect(rand() * w, rand() * h, 20 + rand() * 40, 10 + rand() * 26);
+  // трещины
+  for (let i = 0; i < 8; i++) {
+    let x = rand() * w;
+    let y = rand() * h;
+    g.strokeStyle = 'rgba(55,48,40,.4)';
+    g.lineWidth = 1.2 + rand() * 1.2;
+    g.beginPath();
+    g.moveTo(x, y);
+    for (let k = 0; k < 5; k++) {
+      x += (rand() - 0.5) * 40;
+      y += 10 + rand() * 26;
+      g.lineTo(x, y);
+    }
+    g.stroke();
   }
-  speckle(g, w, h, 59, 180, ['#8f887b', '#d3cdc0', '#7a7368'], 2.5);
+  speckle(g, w, h, 59, 260, ['#8f887b', '#d3cdc0', '#7a7368', '#e9e3d6'], 2.2);
 });
 
 function makeGroundTex(theme) {
@@ -227,13 +361,37 @@ function makeGroundTex(theme) {
     g.fillStyle = grd;
     g.fillRect(0, 0, w, h);
     const rand = rng(theme === 'snow' ? 71 : 73);
-    for (let i = 0, n = theme === 'snow' ? 14 : 10; i < n; i++) {
-      g.fillStyle = theme === 'snow' ? `rgba(165,200,232,${0.05 + rand() * 0.07})` : `rgba(150,100,50,${0.04 + rand() * 0.05})`;
+    const snow = theme === 'snow';
+    // пятна и полосы
+    for (let i = 0, n = snow ? 20 : 16; i < n; i++) {
+      g.fillStyle = snow ? `rgba(165,200,232,${0.05 + rand() * 0.08})` : `rgba(150,100,50,${0.04 + rand() * 0.06})`;
       g.beginPath();
-      g.ellipse(rand() * w, rand() * h, 24 + rand() * 54, 10 + rand() * 26, rand() * 3, 0, Math.PI * 2);
+      g.ellipse(rand() * w, rand() * h, 24 + rand() * 70, 9 + rand() * 26, rand() * 3, 0, Math.PI * 2);
       g.fill();
     }
-    speckle(g, w, h, 77, 500, theme === 'snow' ? ['#c9dff2', '#ffffff', '#b7d3ea'] : ['#b98a4e', '#f5dba8', '#a97b43'], 2.5);
+    // волны песка или снежные заструги
+    for (let i = 0; i < (snow ? 10 : 16); i++) {
+      const y0 = rand() * h;
+      g.strokeStyle = snow ? `rgba(180,210,238,${0.1 + rand() * 0.12})` : `rgba(160,112,56,${0.06 + rand() * 0.07})`;
+      g.lineWidth = 1.5 + rand() * 2.5;
+      g.beginPath();
+      for (let x = 0; x <= w; x += 20) {
+        const y = y0 + Math.sin(x * 0.02 + i * 2) * 9;
+        if (x === 0) g.moveTo(x, y); else g.lineTo(x, y);
+      }
+      g.stroke();
+    }
+    // мелкие камешки / льдинки
+    for (let i = 0; i < 90; i++) {
+      const x = rand() * w;
+      const y = rand() * h;
+      const r = 1 + rand() * 2.4;
+      g.fillStyle = snow ? `rgba(255,255,255,${0.4 + rand() * 0.4})` : `rgba(${140 + rand() * 40},${108 + rand() * 30},${66 + rand() * 22},${0.25 + rand() * 0.3})`;
+      g.beginPath();
+      g.arc(x, y, r, 0, Math.PI * 2);
+      g.fill();
+    }
+    speckle(g, w, h, 77, snow ? 700 : 600, snow ? ['#c9dff2', '#ffffff', '#b7d3ea'] : ['#b98a4e', '#f5dba8', '#a97b43'], 2.2);
   }, [10, 5]);
 }
 
@@ -250,16 +408,24 @@ function makeBlobTex() {
 const blobTex = makeBlobTex();
 
 const M = {
-  wood: new THREE.MeshPhongMaterial({ map: woodTex, shininess: 8, specular: 0x332211 }),
-  woodDark: new THREE.MeshPhongMaterial({ color: 0xd9482f, shininess: 12 }),
-  ice: new THREE.MeshPhongMaterial({ map: iceTex, shininess: 95, specular: 0xcdeeff, transparent: true, opacity: 0.94 }),
-  sand: new THREE.MeshPhongMaterial({ map: sandTex, shininess: 3 }),
-  stone: new THREE.MeshPhongMaterial({ map: stoneTex, shininess: 5 }),
+  wood: new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.78, metalness: 0.0, envMapIntensity: 0.35 }),
+  woodDark: new THREE.MeshStandardMaterial({ color: 0xd9482f, roughness: 0.65, metalness: 0.0, envMapIntensity: 0.35 }),
+  ice: new THREE.MeshStandardMaterial({ map: iceTex, roughness: 0.1, metalness: 0.0, envMapIntensity: 1.1, transparent: true, opacity: 0.93 }),
+  sand: new THREE.MeshStandardMaterial({ map: sandTex, color: 0xe6b678, roughness: 0.95, metalness: 0.0, envMapIntensity: 0.25 }),
+  stone: new THREE.MeshStandardMaterial({ map: stoneTex, color: 0xd4ccbe, roughness: 0.88, metalness: 0.0, envMapIntensity: 0.4 }),
+  metal: new THREE.MeshStandardMaterial({ color: 0x3a3e48, roughness: 0.32, metalness: 0.85, envMapIntensity: 1.0 }),
+  gold: new THREE.MeshStandardMaterial({ color: 0xe8b03a, roughness: 0.22, metalness: 0.9, envMapIntensity: 1.2 }),
+  cactus: new THREE.MeshStandardMaterial({ color: 0x4f9a52, roughness: 0.8 }),
+  rock: new THREE.MeshStandardMaterial({ color: 0x9a7a58, roughness: 0.95, flatShading: true }),
+  mesa: new THREE.MeshStandardMaterial({ color: 0xb8683e, roughness: 0.95, flatShading: true }),
+  pine: new THREE.MeshStandardMaterial({ color: 0x2f6b4f, roughness: 0.85, flatShading: true }),
+  snow: new THREE.MeshStandardMaterial({ color: 0xf4f9ff, roughness: 0.85 }),
+  trunk: new THREE.MeshStandardMaterial({ color: 0x6b4426, roughness: 0.9 }),
 };
-const targetRed = new THREE.MeshPhongMaterial({ color: 0xe8412c, shininess: 35 });
-const targetDark = new THREE.MeshPhongMaterial({ color: 0x2b2523, shininess: 35 });
-const ballMat = new THREE.MeshPhongMaterial({ color: 0x343844, shininess: 70, specular: 0xaab4c8 });
-const ballBandMat = new THREE.MeshPhongMaterial({ color: 0xf0b23a, shininess: 90, specular: 0xfff0b0 });
+const targetRed = new THREE.MeshStandardMaterial({ color: 0xe8412c, roughness: 0.45, metalness: 0.0, envMapIntensity: 0.5 });
+const targetDark = new THREE.MeshStandardMaterial({ color: 0x2b2523, roughness: 0.6, metalness: 0.0, envMapIntensity: 0.4 });
+const ballMat = new THREE.MeshStandardMaterial({ color: 0x343844, roughness: 0.28, metalness: 0.85, envMapIntensity: 1.1 });
+const ballBandMat = new THREE.MeshStandardMaterial({ color: 0xf0b23a, roughness: 0.25, metalness: 0.85, envMapIntensity: 1.2 });
 
 // ---------- Частицы (конфетти, пыль, искры) ----------
 class Particles {
@@ -420,15 +586,177 @@ function buildEnv(themeKey) {
     cap.rotation.y = m.rotation.y;
     envGroup.add(cap);
   }
-  // облака
-  const cloudMat = new THREE.SpriteMaterial({ map: blobTex, transparent: true, opacity: 0.78, depthWrite: false, fog: false });
+  // облака: два слоя, ближние крупнее
+  const cloudMat = new THREE.SpriteMaterial({ map: blobTex, transparent: true, opacity: 0.82, depthWrite: false, fog: false });
+  const cloudFarMat = new THREE.SpriteMaterial({ map: blobTex, transparent: true, opacity: 0.5, depthWrite: false, fog: false });
   const rand2 = rng(131);
-  for (let i = 0; i < 7; i++) {
-    const s = new THREE.Sprite(cloudMat);
-    s.position.set(-70 + rand2() * 140, 30 + rand2() * 14, -85 - rand2() * 45);
-    const sc = 8 + rand2() * 7;
-    s.scale.set(sc * 1.9, sc * 0.62, 1);
-    envGroup.add(s);
+  for (let i = 0; i < 9; i++) {
+    const cl = new THREE.Sprite(i < 6 ? cloudMat : cloudFarMat);
+    const far = i >= 6;
+    cl.position.set(-78 + rand2() * 156, 26 + rand2() * 16 + (far ? 6 : 0), far ? -128 - rand2() * 30 : -82 - rand2() * 40);
+    const sc = (far ? 6 : 8) + rand2() * 7;
+    cl.scale.set(sc * 2.1, sc * 0.6, 1);
+    envGroup.add(cl);
+  }
+  // солнце: мягкое свечение + яркое ядро
+  const sunCol = themeKey === 'canyon' ? 0xffd9a0 : themeKey === 'snow' ? 0xe6f4ff : 0xfff0c0;
+  const glowMat = new THREE.SpriteMaterial({ map: blobTex, color: sunCol, transparent: true, opacity: 0.34, depthWrite: false, fog: false, blending: THREE.AdditiveBlending });
+  const sunGlow = new THREE.Sprite(glowMat);
+  sunGlow.position.set(44, 46, -112);
+  sunGlow.scale.set(30, 30, 1);
+  envGroup.add(sunGlow);
+  const coreMat = new THREE.SpriteMaterial({ map: blobTex, color: 0xffffff, transparent: true, opacity: 0.85, depthWrite: false, fog: false, blending: THREE.AdditiveBlending });
+  const sunCore = new THREE.Sprite(coreMat);
+  sunCore.position.set(44, 46, -111);
+  sunCore.scale.set(8, 8, 1);
+  envGroup.add(sunCore);
+
+  // декор по краям площадки (центр не трогаем — там постройки)
+  const dr = rng(themeKey === 'snow' ? 151 : themeKey === 'canyon' ? 153 : 155);
+  const put = (mesh, x, y, z, ry = dr() * 6.28) => {
+    mesh.position.set(x, y, z);
+    mesh.rotation.y = ry;
+    envGroup.add(mesh);
+    return mesh;
+  };
+  const spots = [];
+  for (let i = 0; i < 14; i++) {
+    const side = i % 2 ? 1 : -1;
+    const x = side * (6.4 + dr() * 9.5);
+    const z = i < 10 ? -6.2 + dr() * 13 : -4.5 - dr() * 3.2;
+    spots.push([x, z]);
+  }
+  // дальние за постройками — по центру, но за стеной (z < -4.6)
+  spots.push([-3.2, -5.6], [3.4, -6.2], [-1.2, -6.8]);
+  for (const [x, z] of spots) {
+    if (themeKey === 'snow') {
+      if (dr() < 0.55) {
+        // ёлка в снегу
+        const g = new THREE.Group();
+        const hgt = 2.2 + dr() * 2.4;
+        const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.18, 0.7, 6), M.trunk);
+        trunk.position.y = 0.35;
+        g.add(trunk);
+        for (let k = 0; k < 3; k++) {
+          const r = (0.95 - k * 0.22) * (hgt / 3.2);
+          const hh = hgt * 0.42;
+          const cone = new THREE.Mesh(new THREE.ConeGeometry(r, hh, 7), M.pine);
+          cone.position.y = 0.7 + k * hgt * 0.27 + hh / 2 - 0.15;
+          g.add(cone);
+          const cap = new THREE.Mesh(new THREE.ConeGeometry(r * 0.72, hh * 0.55, 7), M.snow);
+          cap.position.y = cone.position.y + hh * 0.3;
+          g.add(cap);
+        }
+        g.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+        put(g, x, 0, z);
+      } else {
+        // снежный сугроб
+        const r = 0.8 + dr() * 1.3;
+        const m = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8), M.snow);
+        m.scale.y = 0.42;
+        m.castShadow = true;
+        m.receiveShadow = true;
+        put(m, x, r * 0.12, z, 0);
+      }
+    } else if (themeKey === 'canyon') {
+      if (dr() < 0.5) {
+        // скальный столб-меса
+        const r = 0.7 + dr() * 0.7;
+        const hh = 1.8 + dr() * 2.6;
+        const topR = r * (0.72 + dr() * 0.2);
+        const m = new THREE.Mesh(new THREE.CylinderGeometry(topR, r, hh, 6), M.mesa);
+        m.castShadow = true;
+        m.receiveShadow = true;
+        put(m, x, hh / 2 - 0.05, z);
+        const cap = new THREE.Mesh(new THREE.CylinderGeometry(topR * 0.86, topR * 0.92, 0.22, 6), M.rock);
+        cap.position.set(x, hh + 0.06, z);
+        cap.rotation.y = m.rotation.y;
+        envGroup.add(cap);
+      } else {
+        const r = 0.5 + dr() * 0.8;
+        const m = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 0), M.rock);
+        m.scale.y = 0.7;
+        m.castShadow = true;
+        m.receiveShadow = true;
+        put(m, x, r * 0.35, z);
+      }
+    } else {
+      if (dr() < 0.5) {
+        // кактус
+        const g = new THREE.Group();
+        const hh = 1.1 + dr() * 1.2;
+        const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, hh, 4, 10), M.cactus);
+        body.position.y = hh / 2 + 0.16;
+        g.add(body);
+        const arms = dr() < 0.5 ? 1 : 2;
+        for (let k = 0; k < arms; k++) {
+          const sx = k === 0 ? 1 : -1;
+          const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.1, 0.42 + dr() * 0.2, 3, 8), M.cactus);
+          arm.position.set(sx * 0.33, hh * (0.5 + dr() * 0.2), 0);
+          g.add(arm);
+          const elbow = new THREE.Mesh(new THREE.CapsuleGeometry(0.1, 0.2, 3, 8), M.cactus);
+          elbow.rotation.z = Math.PI / 2;
+          elbow.position.set(sx * 0.2, hh * (0.36 + dr() * 0.1), 0);
+          g.add(elbow);
+        }
+        g.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+        put(g, x, 0, z);
+      } else {
+        // камень или сухой куст
+        if (dr() < 0.5) {
+          const r = 0.35 + dr() * 0.55;
+          const m = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 0), M.rock);
+          m.scale.y = 0.62;
+          m.castShadow = true;
+          m.receiveShadow = true;
+          put(m, x, r * 0.3, z);
+        } else {
+          const g = new THREE.Group();
+          for (let k = 0; k < 5; k++) {
+            const br = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.6 + dr() * 0.4, 4), M.rock);
+            br.position.set((dr() - 0.5) * 0.3, 0.3, (dr() - 0.5) * 0.3);
+            br.rotation.z = (dr() - 0.5) * 0.9;
+            br.rotation.x = (dr() - 0.5) * 0.9;
+            g.add(br);
+          }
+          put(g, x, 0, z);
+        }
+      }
+    }
+  }
+
+  // карта отражений из градиента неба (блики на льду, металле, камне)
+  makeEnvMap(th);
+}
+
+// ---------- Карта окружения (PMREM) ----------
+let pmremGen = null;
+let envRT = null;
+function makeEnvMap(th) {
+  try {
+    if (!pmremGen) pmremGen = new THREE.PMREMGenerator(renderer);
+    const cv = document.createElement('canvas');
+    cv.width = 256;
+    cv.height = 128;
+    const g = cv.getContext('2d');
+    const grd = g.createLinearGradient(0, 0, 0, 128);
+    grd.addColorStop(0, th.skyTop);
+    grd.addColorStop(0.42, th.skyMid);
+    grd.addColorStop(0.5, th.skyBot);
+    grd.addColorStop(0.62, th.g1);
+    grd.addColorStop(1, th.g2);
+    g.fillStyle = grd;
+    g.fillRect(0, 0, 256, 128);
+    const eq = new THREE.CanvasTexture(cv);
+    eq.mapping = THREE.EquirectangularReflectionMapping;
+    eq.colorSpace = THREE.SRGBColorSpace;
+    const rt = pmremGen.fromEquirectangular(eq);
+    eq.dispose();
+    if (envRT) envRT.dispose();
+    envRT = rt;
+    scene.environment = rt.texture;
+  } catch (e) {
+    scene.environment = null;
   }
 }
 
@@ -439,10 +767,10 @@ let muzzleFlash = null;
 let flashT = 0;
 
 function buildCannon() {
-  const woodMat = new THREE.MeshPhongMaterial({ map: woodTex, shininess: 10, specular: 0x332211 });
-  const woodDark = new THREE.MeshPhongMaterial({ color: 0x7d4f25, shininess: 8 });
-  const iron = new THREE.MeshPhongMaterial({ color: 0x33363f, shininess: 60, specular: 0x9aa4b8 });
-  const gold = new THREE.MeshPhongMaterial({ color: 0xe8b03a, shininess: 95, specular: 0xfff0b0 });
+  const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.75, envMapIntensity: 0.4 });
+  const woodDark = new THREE.MeshStandardMaterial({ color: 0x7d4f25, roughness: 0.8, envMapIntensity: 0.35 });
+  const iron = M.metal;
+  const gold = M.gold;
 
   const grp = new THREE.Group();
   grp.position.set(0, 0, 8.8);
@@ -513,6 +841,16 @@ function buildCannon() {
   bore.position.set(0, 0, -1.24);
   barrelGroup.add(bore);
 
+  // пирамидка ядер рядом с пушкой
+  const ballGeo2 = new THREE.SphereGeometry(0.23, 16, 12);
+  for (const [bx, by, bz] of [[1.62, 0.23, 0.28], [2.1, 0.23, 0.12], [1.86, 0.62, 0.2], [-1.62, 0.23, 0.5]]) {
+    const b = new THREE.Mesh(ballGeo2, iron);
+    b.position.set(bx, by, bz);
+    b.castShadow = true;
+    b.receiveShadow = true;
+    grp.add(b);
+  }
+
   // вспышка выстрела
   const flashMat = new THREE.SpriteMaterial({ map: blobTex, color: 0xffd27a, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
   muzzleFlash = new THREE.Sprite(flashMat);
@@ -528,25 +866,28 @@ buildCannon();
 // ---------- Физика ----------
 let world = null;
 let physGround, physBlock, physBall;
-const densities = { wood: 2.1, woodDark: 0.9, ice: 1.9, sand: 2.8, stone: 3.2 };
+const densities = { wood: 3.2, woodDark: 1.2, ice: 2.8, sand: 4.0, stone: 4.6 };
 
 function createWorld() {
   world = new CANNON.World({ gravity: new CANNON.Vec3(0, GRAVITY, 0) });
   world.broadphase = new CANNON.SAPBroadphase(world);
   world.allowSleep = true;
-  world.solver.iterations = 12;
-  world.solver.tolerance = 0.002;
-  world.defaultContactMaterial.friction = 0.55;
+  world.solver.iterations = 16;
+  world.solver.tolerance = 0.001;
+  // В cannon-es предел трения задаётся импульсом на шаг, а не силой.
+  // Делим коэффициент на шаг физики, чтобы трение было обычным (0.4–0.6).
+  const FD = 1 / 60;
+  world.defaultContactMaterial.friction = 0.45 * FD;
   world.defaultContactMaterial.restitution = 0.02;
 
   physGround = new CANNON.Material('ground');
   physBlock = new CANNON.Material('block');
   physBall = new CANNON.Material('ball');
 
-  world.addContactMaterial(new CANNON.ContactMaterial(physGround, physBlock, { friction: 0.85, restitution: 0.02 }));
-  world.addContactMaterial(new CANNON.ContactMaterial(physBlock, physBlock, { friction: 0.7, restitution: 0.02 }));
-  world.addContactMaterial(new CANNON.ContactMaterial(physBall, physBlock, { friction: 0.3, restitution: 0.12 }));
-  world.addContactMaterial(new CANNON.ContactMaterial(physBall, physGround, { friction: 0.5, restitution: 0.25 }));
+  world.addContactMaterial(new CANNON.ContactMaterial(physGround, physBlock, { friction: 0.6 * FD, restitution: 0.02 }));
+  world.addContactMaterial(new CANNON.ContactMaterial(physBlock, physBlock, { friction: 0.45 * FD, restitution: 0.02 }));
+  world.addContactMaterial(new CANNON.ContactMaterial(physBall, physBlock, { friction: 0.25 * FD, restitution: 0.12 }));
+  world.addContactMaterial(new CANNON.ContactMaterial(physBall, physGround, { friction: 0.4 * FD, restitution: 0.25 }));
 
   const groundBody = new CANNON.Body({ mass: 0, material: physGround, shape: new CANNON.Plane() });
   groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
@@ -622,7 +963,7 @@ function makeTarget(x, feetY, z, idx) {
   structGroup.add(group);
 
   const b = new CANNON.Body({
-    mass: 0.42,
+    mass: 0.5,
     material: physBlock,
     shape: new CANNON.Cylinder(0.16, 0.16, 0.56, 8),
     position: new CANNON.Vec3(x, feetY + 0.29, z),
@@ -646,7 +987,7 @@ function makeTarget(x, feetY, z, idx) {
     }
     if (other.kind === 'block' || other.kind === 'target') {
       const v = Math.abs(e.contact.getImpactVelocityAlongNormal());
-      if (v > 2.3) {
+      if (v > TARGET_IMPACT) {
         t.dying = true;
         pendingKills.push(t);
       }
@@ -669,11 +1010,11 @@ function addBlock(b) {
     material: physBlock,
     shape: new CANNON.Box(new CANNON.Vec3(b.w / 2, b.h / 2, b.d / 2)),
     position: new CANNON.Vec3(b.x, b.y, b.z),
-    linearDamping: 0.03,
-    angularDamping: 0.12,
+    linearDamping: 0.04,
+    angularDamping: 0.2,
     allowSleep: true,
-    sleepSpeedLimit: 0.28,
-    sleepTimeLimit: 0.4,
+    sleepSpeedLimit: 0.3,
+    sleepTimeLimit: 0.35,
   });
   if (b.rot) body.quaternion.setFromEuler(b.rot.x || 0, b.rot.y || 0, b.rot.z || 0);
   body.kind = 'block';
@@ -737,7 +1078,7 @@ function loadLevel(idx, mode) {
   }
   pairs.sort((p, q) => q.score - p.score);
   const perBlock = new Int16Array(S.blocks.length);
-  const MAX_BONDS = 210;
+  const MAX_BONDS = 240;
   const PER_BLOCK = 6;
   for (const cand of pairs) {
     if (S.bonds.length >= MAX_BONDS) break;
@@ -884,11 +1225,11 @@ function shoot(target) {
   const { start, vel } = computeShot(target);
 
   const body = new CANNON.Body({
-    mass: 12,
+    mass: BALL_MASS,
     material: physBall,
     shape: new CANNON.Sphere(0.42),
     position: new CANNON.Vec3(start.x, start.y, start.z),
-    linearDamping: 0.008,
+    linearDamping: 0.01,
     angularDamping: 0.05,
   });
   body.velocity.set(vel.x, vel.y, vel.z);
@@ -937,7 +1278,11 @@ function onBallCollide(e) {
   const dust = matKey === 'ice' ? [0xffffff, 0xcdeeff, 0x9fd4f5] : matKey === 'wood' || matKey === 'woodDark' ? [0xd9a05f, 0x8a5a2b, 0xf0c890] : [0xd9b06c, 0xb98a4e, 0xe8d3b0];
   particles.burst(pt.x, pt.y, pt.z, 9, dust, 3.6, 0.55, { size: 0.13, grav: -9 });
 
-  pendingBlasts.push({ pt, big: proj.hits === 1 });
+  // направление удара — скорость шара до шага физики (после отскока она уже другая)
+  const pv = proj.prevVel || { x: 0, y: 0, z: -1 };
+  const vl = Math.hypot(pv.x, pv.y, pv.z) || 1;
+  const dir = { x: pv.x / vl, y: pv.y / vl, z: pv.z / vl };
+  pendingBlasts.push({ pt, big: proj.hits === 1, matKey, dir });
   if (proj.hits === 1) sfx.collapse();
 }
 
@@ -949,7 +1294,7 @@ function processPending() {
   }
   while (pendingBlasts.length) {
     const b = pendingBlasts.shift();
-    blast(b.pt, b.big);
+    blast(b.pt, b.big, b.matKey, b.dir);
   }
 }
 
@@ -965,24 +1310,48 @@ function breakBond(i) {
   }
 }
 
-function blast(point, big) {
+function wakeAllBlocks() {
+  // Спящий блок в связке работает как неподвижная опора, поэтому при ударе
+  // будим всю конструкцию — дальше она сама успокоится и уснёт.
+  for (const bl of S.blocks) bl.body.wakeUp();
+}
+
+function blast(point, big, matKey, dir) {
   if (!world) return;
-  // рвём связи рядом с точкой удара
-  const R = big ? IMPACT_BOND_RADIUS : IMPACT_BOND_RADIUS * 0.72;
+  wakeAllBlocks();
+
+  // 1. Рвём связи рядом с точкой попадания.
+  const baseR = matKey === 'ice' ? ICE_BOND_RADIUS : IMPACT_BOND_RADIUS;
+  const R = big ? baseR : baseR * 0.72;
   for (let i = S.bonds.length - 1; i >= 0; i--) {
     const b = S.bonds[i];
     b.a.pointToWorldFrame(b.c.pivotA, bTmp);
     const dx = bTmp.x - point.x;
     const dy = bTmp.y - point.y;
     const dz = bTmp.z - point.z;
-    if (dx * dx + dy * dy + dz * dz < R * R) {
-      b.a.wakeUp();
-      b.b.wakeUp();
-      breakBond(i);
-    }
+    if (dx * dx + dy * dy + dz * dz < R * R) breakBond(i);
   }
-  // толкаем блоки и человечков ударной волной
-  const PW = big ? 1 : 0.45;
+
+  // 2. Удар «выбивает» блоки у точки попадания по направлению полёта шара.
+  const D = dir || { x: 0, y: 0, z: -1 };
+  for (const bl of S.blocks) {
+    const body = bl.body;
+    const dx = body.position.x - point.x;
+    const dy = body.position.y - point.y;
+    const dz = body.position.z - point.z;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > PUNCH_RADIUS * PUNCH_RADIUS) continue;
+    const d = Math.sqrt(d2);
+    const f = 1 - d / PUNCH_RADIUS;
+    const k = body.mass * PUNCH_K * (0.35 + 0.65 * f);
+    body.wakeUp();
+    body.applyImpulse(
+      new CANNON.Vec3((D.x + dx * 0.25) * k, (D.y * 0.5 + PUNCH_UP * 0.25 + dy * 0.2) * k, (D.z + dz * 0.25) * k),
+      new CANNON.Vec3(0, 0, 0)
+    );
+  }
+
+  // 3. Небольшая ударная волна вокруг точки удара.
   for (const bl of S.blocks) {
     const body = bl.body;
     const dx = body.position.x - point.x;
@@ -991,15 +1360,13 @@ function blast(point, big) {
     const d2 = dx * dx + dy * dy + dz * dz;
     if (d2 > BLAST_RADIUS * BLAST_RADIUS) continue;
     const d = Math.sqrt(d2);
-    const f = (1 - d / BLAST_RADIUS) * PW;
+    const f = 1 - d / BLAST_RADIUS;
     const inv = 1 / Math.max(0.4, d);
-    const k = body.mass * 8.5 * f;
-    body.wakeUp();
-    const ox = (Math.random() - 0.5) * 0.3;
-    const oy = (Math.random() - 0.5) * 0.3;
-    const oz = (Math.random() - 0.5) * 0.3;
-    body.applyImpulse(new CANNON.Vec3(dx * inv * k, (dy * inv + 0.4) * k, dz * inv * k - 0.25 * k), new CANNON.Vec3(ox, oy, oz));
+    const k = body.mass * BLAST_K * f;
+    body.applyImpulse(new CANNON.Vec3(dx * inv * k, (dy * inv + 0.25) * k, dz * inv * k), new CANNON.Vec3(0, 0, 0));
   }
+
+  // 4. Человечков рядом отбрасывает.
   for (const t of S.targets) {
     if (!t.alive) continue;
     const body = t.body;
@@ -1007,13 +1374,13 @@ function blast(point, big) {
     const dy = body.position.y - point.y;
     const dz = body.position.z - point.z;
     const d2 = dx * dx + dy * dy + dz * dz;
-    if (d2 > 2.7 * 2.7) continue;
+    if (d2 > 1.8 * 1.8) continue;
     const d = Math.sqrt(d2);
-    const f = (1 - d / 2.7) * PW;
+    const f = 1 - d / 1.8;
     const inv = 1 / Math.max(0.4, d);
-    const k = body.mass * 16 * f;
+    const k = body.mass * 5 * f;
     body.wakeUp();
-    body.applyImpulse(new CANNON.Vec3(dx * inv * k, (dy * inv + 0.7) * k, dz * inv * k), new CANNON.Vec3(0, 0, 0));
+    body.applyImpulse(new CANNON.Vec3(dx * inv * k, (dy * inv + 0.4) * k, dz * inv * k), new CANNON.Vec3(0, 0, 0));
   }
 }
 
@@ -1076,9 +1443,10 @@ function updatePlaying(dt) {
     const avy = a.angularVelocity.y - c.angularVelocity.y;
     const avz = a.angularVelocity.z - c.angularVelocity.z;
     const av = Math.hypot(avx, avy, avz);
-    if (stretch > BREAK_STRETCH || rel > BREAK_SPEED || av > 9) {
+    if (stretch > BREAK_STRETCH || rel > BREAK_SPEED || av > BREAK_ANG) {
       a.wakeUp();
       c.wakeUp();
+      wakeAllBlocks();
       breakBond(i);
     }
   }
@@ -1109,7 +1477,7 @@ function updatePlaying(dt) {
     if (!t.alive) continue;
     const b = t.body;
     const speed = b.velocity.length();
-    if (b.position.y < t.startY - TARGET_DROP || b.position.y < -2 || speed > 6.2) killTarget(t);
+    if (b.position.y < t.startY - TARGET_DROP || b.position.y < -2 || speed > TARGET_SPEED) killTarget(t);
   }
 
   // снаряды: убираем, когда отработали
@@ -1358,6 +1726,7 @@ async function doShare(text) {
 const COUNTS = LEVELS.map((l) => l.build().targets.length);
 
 function startLevel(idx) {
+  enterFullscreen();
   S.screen = 'playing';
   loadLevel(idx, 'play');
   hideOverlays();
@@ -1412,6 +1781,63 @@ function grantAdReward() {
   updateHud();
   toast('+2 снаряда! Ещё есть шанс');
 }
+
+// ---------- Полный экран ----------
+const fsRoot = document.documentElement;
+const fsSupported = !!(fsRoot.requestFullscreen || fsRoot.webkitRequestFullscreen);
+function fsElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+function enterFullscreen() {
+  if (!fsSupported || fsElement()) return;
+  try {
+    const p = fsRoot.requestFullscreen ? fsRoot.requestFullscreen({ navigationUI: 'hide' }) : fsRoot.webkitRequestFullscreen();
+    if (p && p.catch) p.catch(() => {});
+  } catch (e) {}
+}
+function exitFullscreen() {
+  try {
+    if (document.exitFullscreen) document.exitFullscreen();
+    else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+  } catch (e) {}
+}
+function toggleFullscreen() {
+  if (fsElement()) exitFullscreen(); else enterFullscreen();
+}
+const FS_ICON_ON = '<svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path fill="currentColor" d="M4 9V4h5v2H6v3H4zm11-5h5v5h-2V6h-3V4zM4 15h2v3h3v2H4v-5zm14 0h2v5h-5v-2h3v-3z"/></svg>';
+const FS_ICON_OFF = '<svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path fill="currentColor" d="M9 9H4V7h3V4h2v5zm6-5h2v3h3v2h-5V4zM4 15h5v5H7v-3H4v-2zm11 0h5v2h-3v3h-2v-5z"/></svg>';
+function updateFsButtons() {
+  const on = !!fsElement();
+  for (const id of ['fsBtn', 'fsMenuBtn']) {
+    const b = $(id);
+    if (!b) continue;
+    b.innerHTML = on ? FS_ICON_ON : FS_ICON_OFF;
+    b.setAttribute('aria-label', on ? 'Выйти из полноэкранного режима' : 'Во весь экран');
+    b.classList.toggle('fs-on', on);
+  }
+}
+for (const id of ['fsBtn', 'fsMenuBtn']) {
+  const b = $(id);
+  if (!b) continue;
+  if (!fsSupported) {
+    b.style.display = 'none';
+    continue;
+  }
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    sfx.click();
+    toggleFullscreen();
+  });
+}
+document.addEventListener('fullscreenchange', () => {
+  updateFsButtons();
+  setTimeout(resize, 80);
+});
+document.addEventListener('webkitfullscreenchange', () => {
+  updateFsButtons();
+  setTimeout(resize, 80);
+});
+updateFsButtons();
 
 // кнопки меню
 $('playBtn').addEventListener('click', () => {
@@ -1659,6 +2085,10 @@ function frame(now) {
   if (world && S.screen !== 'pause') {
     if (S.screen === 'playing') {
       updatePlaying(dt);
+    }
+    for (const p of S.projectiles) {
+      const v = p.body.velocity;
+      p.prevVel = { x: v.x, y: v.y, z: v.z };
     }
     world.step(1 / 60, dt, 3);
     if (S.screen === 'playing') processPending();
